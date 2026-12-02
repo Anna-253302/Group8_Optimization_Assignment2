@@ -1892,3 +1892,65 @@ def evaluate_fixed_prices_under_uncertainty(
         ),
         "scenarios": evaluated,
     }
+
+
+# ==========================================================
+# QUESTION 3: EXTENDED OUT-OF-SAMPLE EVALUATION
+# ==========================================================
+
+def calculate_q3_manager_surplus(scenario, *, tolerance=1e-5):
+    """Reconcile a fixed-price scenario's manager and member costs in DKK."""
+    if not np.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("Accounting tolerance must be finite and positive")
+    members = scenario["members"]
+    community = scenario["community"]
+    components = community["objective_components_DKK"]
+    payments = sum(m["internal_electricity_payment_DKK"] for m in members.values())
+    individual_cost = sum(m["total_member_objective_DKK"] for m in members.values())
+    external = sum(components[k] for k in (
+        "energy_market_DKK", "grid_tariffs_DKK", "congestion_penalty_DKK"))
+    surplus = payments - external
+    residual = individual_cost - community["total_objective_DKK"] - surplus
+    if not np.all(np.isfinite([payments, individual_cost, external, surplus, residual])):
+        raise ValueError(f"Scenario {scenario['id']}: nonfinite accounting values")
+    if abs(residual) > tolerance:
+        raise ValueError(f"Scenario {scenario['id']}: manager accounting residual "
+                         f"{residual:.9g} DKK exceeds {tolerance:g} DKK")
+    return {"total_internal_payments_DKK": float(payments),
+            "external_electricity_bill_DKK": float(external),
+            "manager_surplus_DKK": float(surplus),
+            "manager_deficit": bool(surplus < -tolerance),
+            "total_individual_cost_DKK": float(individual_cost),
+            "accounting_identity_residual_DKK": float(residual)}
+
+
+def calculate_q3_reference_costs(community, scenarios):
+    """Solve Model R for each realized scenario; return scenario/member DKK costs."""
+    from dataclasses import replace
+    from .model import solve_community
+
+    scenarios = list(scenarios)
+    if not scenarios:
+        raise ValueError("At least one scenario is required")
+    probabilities = [float(s["probability"]) for s in scenarios]
+    if (not np.all(np.isfinite(probabilities)) or any(p < 0 for p in probabilities)
+            or not np.isclose(sum(probabilities), 1.0, atol=1e-9, rtol=0)):
+        raise ValueError("Scenario probabilities must be nonnegative and sum to one")
+    expected_ids = set(community.member_ids)
+    costs = {}
+    for scenario in scenarios:
+        sid = scenario["id"]
+        if sid in costs:
+            raise ValueError(f"Duplicate scenario ID {sid!r}")
+        members = scenario["members"]
+        members = list(members.values()) if isinstance(members, Mapping) else list(members)
+        ids = [member.consumer_id for member in members]
+        if len(ids) != len(set(ids)) or set(ids) != expected_ids:
+            raise ValueError(f"Scenario {sid}: members do not match the community")
+        result = solve_community(replace(community, members=members), model_type="R")
+        if set(result) != expected_ids:
+            raise ValueError(f"Scenario {sid}: Model R returned mismatched members")
+        costs[sid] = {cid: float(result[cid].objective_DKK) for cid in ids}
+        if not np.all(np.isfinite(list(costs[sid].values()))):
+            raise ValueError(f"Scenario {sid}: Model R returned a nonfinite cost")
+    return costs

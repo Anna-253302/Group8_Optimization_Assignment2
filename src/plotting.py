@@ -481,3 +481,230 @@ def plot_report_contract_sensitivity(rows, output_dir, dimension, base_value, th
         peak_ax.legend(loc="upper left", fontsize=8)
     fig.tight_layout(rect=(0, bottom_margin, 1, 1))
     _save_report_figure(fig,output_dir,'report_contract_sensitivity')
+
+
+# ==========================================================
+# QUESTION 3: STOCHASTIC PRICING AND OOS ANALYSIS
+# ==========================================================
+
+def _q3_equal_probabilities(rows):
+    """Validate equal scenario weights for unweighted distribution plots."""
+    weights = np.array([float(r['probability']) for r in rows])
+    if not len(weights) or not np.all(np.isfinite(weights)) or np.any(weights < 0):
+        raise ValueError('Scenario probabilities must be finite and nonnegative')
+    if not np.isclose(weights.sum(), 1, atol=1e-9, rtol=0):
+        raise ValueError('Scenario probabilities must sum to one')
+    if not np.allclose(weights, weights[0], atol=1e-9, rtol=0):
+        raise ValueError('This distribution plot requires equally weighted scenarios')
+
+
+@_report_style
+def plot_q3_implementation_gap(rows, output_dir):
+    """Compare optimistic and independently evaluated expected costs [DKK/day]."""
+    fields = [('in_sample_expected_cost_DKK', 'Optimistic IS'),
+              ('independent_in_sample_cost_DKK', 'Independent IS'),
+              ('out_of_sample_expected_cost_DKK', 'Independent OOS')]
+    rows = [r for r in rows if any(r.get(k) not in (None, '') for k, _ in fields)]
+    if not rows:
+        raise ValueError('No expected community costs available for implementation-gap plot')
+    fig, ax = plt.subplots(figsize=(6.3, 3.2), layout='constrained')
+    x = np.arange(len(rows)); width = .8 / len(fields)
+    for j, (field, label) in enumerate(fields):
+        values = [float(r[field]) if r.get(field) not in (None, '') else np.nan for r in rows]
+        ax.bar(x - .4 + (j + .5) * width, values, width, label=label)
+    ax.set_xticks(x, [r['strategy'] for r in rows], rotation=25, ha='right')
+    ax.set_ylabel('Expected community cost [DKK/day]')
+    ax.legend(ncol=3); ax.grid(axis='y', alpha=.17); ax.set_axisbelow(True)
+    _save_report_figure(fig, output_dir, 'q3_implementation_gap')
+
+
+@_report_style
+def plot_q3_cost_distribution(scenarios, output_dir):
+    """Plot equally weighted OOS costs and the empirical upper-tail CVaR 95%."""
+    labels = list(scenarios); values = []
+    for label in labels:
+        rows = scenarios[label]; _q3_equal_probabilities(rows)
+        costs = np.array([float(r['total_community_objective_DKK']) for r in rows])
+        if not np.all(np.isfinite(costs)):
+            raise ValueError(f'{label}: nonfinite community costs')
+        values.append(costs)
+    if not values:
+        raise ValueError('No OOS scenario costs available')
+    fig, ax = plt.subplots(figsize=(6.3, 3.2), layout='constrained')
+    ax.boxplot(values, whis=(5, 95), showmeans=True, showfliers=True)
+    for i, costs in enumerate(values, 1):
+        # Fractional tail weighting also handles counts not divisible by 20.
+        ordered = np.sort(costs)[::-1]; tail = .05 * len(ordered)
+        whole = int(np.floor(tail)); fraction = tail - whole
+        cvar = (ordered[:whole].sum() + (fraction * ordered[whole] if fraction else 0)) / tail
+        ax.scatter(i, cvar, marker='D', s=25, color='#CC79A7', zorder=4,
+                   label='CVaR 95%' if i == 1 else None)
+    ax.set_xticks(np.arange(1, len(labels) + 1), labels, rotation=25, ha='right')
+    ax.set_ylabel('Community cost [DKK/day]'); ax.legend(); ax.grid(axis='y', alpha=.17)
+    _save_report_figure(fig, output_dir, 'q3_cost_distribution')
+
+
+@_report_style
+def plot_q3_manager_surplus(scenarios, output_dir):
+    """Plot realized manager surplus [DKK/day] from equally weighted scenarios."""
+    labels = list(scenarios); values = []
+    for label in labels:
+        rows = scenarios[label]; _q3_equal_probabilities(rows)
+        values.append([float(r['manager_surplus_DKK']) for r in rows])
+    if not values:
+        raise ValueError('No manager-surplus scenarios available')
+    fig, ax = plt.subplots(figsize=(6.3, 3.2), layout='constrained')
+    ax.boxplot(values, whis=(5, 95), showmeans=True, showfliers=True)
+    ax.axhline(0, color='#444444', lw=.9)
+    ax.set_xticks(np.arange(1, len(labels) + 1), labels, rotation=25, ha='right')
+    ax.set_ylabel('Manager surplus [DKK/day]'); ax.grid(axis='y', alpha=.17)
+    _save_report_figure(fig, output_dir, 'q3_manager_surplus')
+
+
+def _q3_hourly_matrix(rows, field):
+    """Return hours, scenario matrix, and weights for a complete hourly table."""
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(str(row['scenario_id']), []).append(row)
+    if not grouped:
+        raise ValueError('Hourly table is empty')
+    matrix, probabilities, hours = [], [], None
+    for sid, records in grouped.items():
+        records = sorted(records, key=lambda r: int(r['hour']))
+        current = [int(r['hour']) for r in records]
+        if len(current) != len(set(current)) or (hours is not None and current != hours):
+            raise ValueError(f'Scenario {sid}: inconsistent hourly rows')
+        hours = current
+        p = np.array([float(r['probability']) for r in records])
+        if not np.allclose(p, p[0], atol=1e-12, rtol=0):
+            raise ValueError(f'Scenario {sid}: inconsistent probabilities')
+        probabilities.append(p[0]); matrix.append([float(r[field]) for r in records])
+    matrix = np.asarray(matrix); probabilities = np.asarray(probabilities)
+    if (not np.all(np.isfinite(matrix)) or not np.all(np.isfinite(probabilities))
+            or np.any(probabilities < 0) or not np.isclose(probabilities.sum(), 1, atol=1e-9, rtol=0)):
+        raise ValueError('Invalid hourly values or scenario probabilities')
+    return np.asarray(hours), matrix, probabilities
+
+
+@_report_style
+def plot_q3_import_profiles(hourly, output_dir):
+    """Expected import and scenario 10th–90th percentile band [kW]."""
+    fig, ax = plt.subplots(figsize=(6.3, 3.3), layout='constrained')
+    reference_hours = reference_cap = None
+    for label, rows in hourly.items():
+        hours, imports, weights = _q3_hourly_matrix(rows, 'community_import_kW')
+        if not np.allclose(weights, weights[0], atol=1e-9, rtol=0):
+            raise ValueError('Import percentiles require equally weighted scenarios')
+        cap_hours, caps, _ = _q3_hourly_matrix(rows, 'capacity_limit_kW')
+        if not np.array_equal(hours, cap_hours) or not np.allclose(caps, caps[0], atol=1e-9):
+            raise ValueError(f'{label}: inconsistent capacity limits')
+        if reference_hours is not None and (not np.array_equal(hours, reference_hours)
+                                           or not np.allclose(caps[0], reference_cap)):
+            raise ValueError('Strategies must have matching hours and capacity limits')
+        reference_hours, reference_cap = hours, caps[0]
+        line, = ax.plot(hours, weights @ imports, label=label)
+        lo, hi = np.percentile(imports, [10, 90], axis=0)
+        ax.fill_between(hours, lo, hi, color=line.get_color(), alpha=.13)
+    if reference_hours is None:
+        raise ValueError('No hourly metrics available')
+    ax.plot(reference_hours, reference_cap, '--', color='#555555', label='DSO cap')
+    ax.set(xlabel='Hour', ylabel='Community import [kW]')
+    ax.grid(axis='y', alpha=.17); ax.legend(ncol=2)
+    _save_report_figure(fig, output_dir, 'q3_import_profiles')
+
+
+@_report_style
+def plot_q3_congestion_heatmap(hourly, output_dir, *, tolerance=1e-6):
+    """Heatmaps of expected exceedance [kW] and hourly violation probability [%]."""
+    labels, magnitude, frequency, common_hours = [], [], [], None
+    for label, rows in hourly.items():
+        hours, excess, weights = _q3_hourly_matrix(rows, 'capacity_exceedance_kW')
+        if common_hours is not None and not np.array_equal(hours, common_hours):
+            raise ValueError('Strategy hours differ')
+        common_hours = hours; labels.append(label)
+        magnitude.append(weights @ excess); frequency.append(100 * (weights @ (excess > tolerance)))
+    if not labels:
+        raise ValueError('No hourly congestion data available')
+    fig, axes = plt.subplots(2, 1, figsize=(6.3, 3.7), layout='constrained')
+    for ax, data, label in zip(axes, (magnitude, frequency), ('Exceedance [kW]', 'Probability [%]')):
+        im = ax.imshow(data, aspect='auto', interpolation='nearest', origin='upper')
+        ax.set_yticks(range(len(labels)), labels)
+        ax.set_xticks(range(len(common_hours)), common_hours)
+        fig.colorbar(im, ax=ax, label=label)
+    axes[-1].set_xlabel('Hour'); _label_panels(axes)
+    _save_report_figure(fig, output_dir, 'q3_congestion_heatmap')
+
+
+@_report_style
+def plot_q3_cost_breakdown(scenarios, output_dir):
+    """Probability-weighted community cost components [DKK/day]."""
+    fields = [('energy_market_DKK', 'Energy market'), ('grid_tariffs_DKK', 'Grid tariffs'),
+              ('pv_production_DKK', 'PV production'), ('disutility_DKK', 'Disutility'),
+              ('congestion_penalty_DKK', 'Congestion penalty')]
+    labels = list(scenarios)
+    if not labels:
+        raise ValueError('No scenario metrics available')
+    totals = []
+    for label in labels:
+        rows = scenarios[label]
+        probabilities = np.array([float(r['probability']) for r in rows])
+        if (not len(probabilities) or np.any(probabilities < 0)
+                or not np.all(np.isfinite(probabilities))
+                or not np.isclose(probabilities.sum(), 1, atol=1e-9, rtol=0)):
+            raise ValueError(f'{label}: invalid scenario probabilities')
+        totals.append([sum(p * float(row[field]) for p, row in zip(probabilities, rows))
+                       for field, _ in fields])
+    totals = np.asarray(totals)
+    if not np.all(np.isfinite(totals)):
+        raise ValueError('Nonfinite cost components')
+    fig, ax = plt.subplots(figsize=(6.3, 3.2), layout='constrained')
+    x = np.arange(len(labels)); positive = np.zeros(len(labels)); negative = positive.copy()
+    for j, (_, name) in enumerate(fields):
+        values = totals[:, j]; bottom = np.where(values >= 0, positive, negative)
+        ax.bar(x, values, bottom=bottom, label=name)
+        positive += np.maximum(values, 0); negative += np.minimum(values, 0)
+    ax.axhline(0, color='#444444', lw=.8)
+    ax.set_xticks(x, labels, rotation=25, ha='right')
+    ax.set_ylabel('Expected cost [DKK/day]'); ax.legend(ncol=2)
+    _save_report_figure(fig, output_dir, 'q3_cost_breakdown')
+
+
+@_report_style
+def plot_q3_price_dispatch(diagnostics, output_dir, *, scenario_id):
+    """Compare saved optimistic and independent dispatch for one shared scenario.
+
+    ``diagnostics`` maps strategy names to hourly diagnostic CSV records. The
+    caller supplies a common scenario ID and chooses the training configurations.
+    """
+    if not diagnostics:
+        raise ValueError('No training diagnostics supplied')
+    fig, axes = plt.subplots(3, 1, figsize=(6.3, 5), sharex=True, layout='constrained')
+    reference_hours = reference_cap = None
+    for name, rows in diagnostics.items():
+        selected = sorted((r for r in rows if str(r['scenario']) == str(scenario_id)),
+                          key=lambda r: int(r['hour']))
+        if not selected:
+            raise ValueError(f'{name}: scenario {scenario_id} is missing')
+        hours = np.array([int(r['hour']) for r in selected])
+        cap = np.array([float(r['cap_kW']) for r in selected])
+        if len(set(hours)) != len(hours):
+            raise ValueError(f'{name}: duplicate diagnostic hours')
+        if reference_hours is not None and (not np.array_equal(hours, reference_hours)
+                                           or not np.allclose(cap, reference_cap)):
+            raise ValueError('Diagnostic scenarios have different hours or capacity limits')
+        reference_hours, reference_cap = hours, cap
+        for ax, field in zip(axes, ('price_DKK_per_kWh', 'optimistic_import_kW',
+                                    'independent_import_kW')):
+            values = np.array([float(r[field]) for r in selected])
+            if not np.all(np.isfinite(values)):
+                raise ValueError(f'{name}: invalid {field}')
+            ax.step(hours, values, where='mid', label=name)
+    for ax in axes[1:]:
+        ax.step(reference_hours, reference_cap, where='mid', color='#555555', ls='--', label='DSO cap')
+    axes[0].set_ylabel('Internal price [DKK/kWh]')
+    axes[1].set_ylabel('Optimistic import [kW]')
+    axes[2].set(ylabel='Independent import [kW]', xlabel='Hour')
+    for ax in axes:
+        ax.grid(axis='y', alpha=.17); ax.legend(ncol=2)
+    _label_panels(axes)
+    _save_report_figure(fig, output_dir, 'q3_price_dispatch')

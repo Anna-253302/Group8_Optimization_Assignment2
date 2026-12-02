@@ -1141,6 +1141,10 @@ def main() -> None:
         default=300,
         help="Gurobi time limit in seconds for Q3 stochastic optimization."
     )
+    q3_saved = ap.add_mutually_exclusive_group()
+    q3_saved.add_argument('--q3-postprocess', action='store_true', help='Evaluate saved Q3 prices on common OOS scenarios')
+    q3_saved.add_argument('--q3-plots', action='store_true', help='Plot saved Q3 results without solving')
+    ap.add_argument('--q3-runs', nargs='+', help='Stems of stochastic result files to include')
     args = ap.parse_args()
     if args.report_plots and (args.sensitivity or args.ir_slack_check or args.feasibility_check
                              or args.q3_scenarios or args.q3_evaluate or args.validate_fixed_prices
@@ -1192,6 +1196,12 @@ def main() -> None:
         ap.error("Sweep values and --no-refine require --sensitivity")
     community = load_community(args.community, day=args.day)
     output_dir = RESULTS_DIR / args.community / args.day
+    if args.q3_postprocess:
+        run_q3_postprocessing(community, output_dir, runs=args.q3_runs)
+        return
+    if args.q3_plots:
+        run_q3_saved_plots(output_dir, runs=args.q3_runs)
+        return
     print(community.summary(), "\n")
     if args.report_plots:
         run_q2_report_plots(community,output_dir)
@@ -2016,6 +2026,155 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
 
     return result
 
+
+
+def _q3_saved_runs(output_dir, runs):
+    """Load stochastic result JSONs, retaining runs without an incumbent."""
+    directory = Path(output_dir) / 'Q3' / 'stochastic'
+    files = sorted(directory.glob('*.json'))
+    by_name = {path.stem: path for path in files}
+    if runs is not None:
+        missing = set(runs) - set(by_name)
+        if missing:
+            raise FileNotFoundError(f'Q3 result files not found in {directory}: {sorted(missing)}')
+        files = [by_name[name] for name in runs]
+    return [(path, json.loads(path.read_text(encoding='utf-8'))) for path in files]
+
+
+def _q3_write_table(path, rows):
+    if not rows:
+        raise ValueError(f'Cannot write empty Q3 table: {path}')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def run_q3_postprocessing(community, output_dir, *, runs=None):
+    """Evaluate saved price vectors using independent Model R and follower LPs."""
+    from src.analysis import calculate_q3_manager_surplus, calculate_q3_reference_costs
+
+    directory = Path(output_dir) / 'Q3' / 'postprocessing'
+    scenarios = prepare_q3_scenarios(community, n=100, seed=999)
+    identity = _q3_warm_start_identity(community, scenarios, 100, 999)
+    metadata_path = directory / 'evaluation_metadata.json'
+    if metadata_path.exists():
+        old = json.loads(metadata_path.read_text(encoding='utf-8'))
+        if old.get('scenario_identity') != identity:
+            raise ValueError('Existing postprocessing uses different scenarios or community data')
+    stochastic = _q3_saved_runs(output_dir, runs)
+    dp_path = Path(output_dir) / 'DP' / 'cap_only.json'
+    dp = json.loads(dp_path.read_text(encoding='utf-8'))
+    prices = [row['dp_internal_price_DKK_per_kWh'] for row in sorted(dp['hourly'], key=lambda row: row['hour'])]
+    strategies = [('Deterministic_DP', prices, dp_path, None)]
+    for path, data in stochastic:
+        if not data.get('solution_available'):
+            print(f'{path.stem}: no feasible incumbent; skipping evaluation')
+            continue
+        if data.get('out_of_sample_count') != 100 or data.get('out_of_sample_seed') != 999:
+            raise ValueError(f'{path.name}: saved OOS settings do not match 100 scenarios, seed 999')
+        saved = data.get('out_of_sample_scenarios')
+        if saved is not None:
+            generated = [{'id': int(s['id']), 'probability': float(s['probability']), 'theta': s['theta']} for s in scenarios]
+            if _canonical_q3_value(saved) != _canonical_q3_value(generated):
+                raise ValueError(f'{path.name}: saved OOS scenarios differ from generated scenarios')
+        strategies.append((path.stem, data.get('prices_DKK_per_kWh'), path, data))
+    n = community.members[0].n_hours
+    for name, vector, _, _ in strategies:
+        a = np.asarray(vector, dtype=float)
+        if a.shape != (n,) or not np.all(np.isfinite(a)):
+            raise ValueError(f'{name}: expected {n} finite hourly prices')
+    reference = calculate_q3_reference_costs(community, scenarios)
+    source_members = {s['id']: {m.consumer_id: m for m in s['members']} for s in scenarios}
+    summary = []
+    for name, vector, source, saved in strategies:
+        evaluation = evaluate_fixed_prices_under_uncertainty(community, np.asarray(vector), scenarios)
+        scenario_rows, hourly_rows, member_rows, member_hourly = [], [], [], []
+        for scenario in evaluation['scenarios']:
+            sid = scenario['id']; prob = scenario['probability']; c = scenario['community']
+            base = {'strategy': name, 'scenario_id': sid, 'probability': prob}
+            account = calculate_q3_manager_surplus(scenario)
+            scenario_rows.append({**base, 'total_community_objective_DKK': c['total_objective_DKK'],
+                **c['objective_components_DKK'], 'daily_import_kWh': c['daily_import_kWh'],
+                'daily_export_kWh': c['daily_export_kWh'], 'peak_community_import_kW': c['peak_community_import_kW'],
+                'capacity_exceedance_kWh': c['capacity_exceedance_kWh'],
+                'maximum_capacity_exceedance_kW': c['maximum_capacity_exceedance_kW'],
+                'congested_hours': c['congested_hours'], 'capacity_violated': not c['capacity_satisfied'], **account})
+            for t in range(n):
+                hourly_rows.append({**base, 'hour': t + 1, 'internal_price_DKK_per_kWh': float(vector[t]),
+                    'day_ahead_price_DKK_per_kWh': float(community.energy_price[t]),
+                    'community_import_kW': c['community_import_kW'][t], 'community_export_kW': c['community_export_kW'][t],
+                    'community_net_exchange_kW': c['community_net_exchange_kW'][t], 'capacity_limit_kW': c['capacity_limit_kW'][t],
+                    'capacity_exceedance_kW': c['capacity_exceedance_kW'][t],
+                    'capacity_violated': bool(c['capacity_exceedance_kW'][t] > evaluation['tolerance'])})
+            for cid, metrics in scenario['members'].items():
+                member = source_members[sid][cid]; response = scenario['member_results'][cid]
+                gain = reference[sid][cid] - metrics['total_member_objective_DKK']
+                attributes = {'consumer_id': cid, 'archetype': member.archetype,
+                              'has_pv': member.has_pv, 'has_battery': member.has_battery}
+                member_rows.append({**base, **attributes, **metrics, 'reference_cost_DKK': reference[sid][cid],
+                                    'gain_vs_R_DKK': gain, 'individual_rationality': gain >= -1e-5})
+                for t in range(n):
+                    member_hourly.append({**base, **attributes, 'hour': t + 1,
+                        'reference_load_kW': member.reference_load[t], 'actual_load_kW': response.load_kW[t],
+                        'pv_generation_kW': response.pv_kW[t],
+                        'battery_charge_kW': response.charge_kW[t] if member.has_battery else 0,
+                        'battery_discharge_kW': response.discharge_kW[t] if member.has_battery else 0,
+                        'battery_soc_kWh': response.soc_kWh[t] if member.has_battery else '',
+                        'net_exchange_kW': response.net_exchange_kW[t], 'absolute_load_deviation_kW': response.deviation_kW[t]})
+        expected = [len(scenarios), len(scenarios)*n, len(scenarios)*len(community.members), len(scenarios)*len(community.members)*n]
+        tables = [scenario_rows, hourly_rows, member_rows, member_hourly]
+        if [len(table) for table in tables] != expected:
+            raise ValueError(f'{name}: unexpected Q3 table dimensions')
+        for filename, rows in zip(('scenario_metrics.csv', 'hourly_metrics.csv', 'member_metrics.csv', 'member_hourly_metrics.csv'), tables):
+            _q3_write_table(directory / name / filename, rows)
+        cost = evaluation['expected_community_objective_DKK']
+        previous = None if saved is None else saved.get('out_of_sample_expected_cost_DKK')
+        difference = None if previous is None else cost - previous
+        print(f'{name}: OOS cost {cost:.6f} DKK; difference from saved: {difference}')
+        summary.append({'strategy': name, 'expected_community_objective_DKK': cost,
+                        'saved_oos_cost_DKK': previous, 'difference_DKK': difference,
+                        'expected_capacity_exceedance_kWh': evaluation['expected_capacity_exceedance_kWh'],
+                        'capacity_violation_probability': evaluation['probability_of_capacity_exceedance']})
+    _q3_write_table(directory / 'summary_metrics.csv', summary)
+    metadata_path.write_text(json.dumps({'scenario_identity': identity, 'sources': {name: str(path) for name, _, path, _ in strategies},
+                                         'prices_DKK_per_kWh': {name: list(vector) for name, vector, _, _ in strategies}},
+                                        indent=2, allow_nan=False) + '\n', encoding='utf-8')
+
+
+def run_q3_saved_plots(output_dir, *, runs=None):
+    """Generate available Q3 figures from saved CSV/JSON; do not solve models."""
+    from src.plotting import (plot_q3_implementation_gap, plot_q3_cost_distribution,
+        plot_q3_manager_surplus, plot_q3_import_profiles, plot_q3_congestion_heatmap,
+        plot_q3_cost_breakdown)
+
+    folder = Path(output_dir) / 'Q3' / 'postprocessing'
+    figures = Path(output_dir) / 'Q3' / 'figures'
+    saved = _q3_saved_runs(output_dir, runs)
+    comparison = [{'strategy': path.stem, **data} for path, data in saved if data.get('solution_available')]
+    if comparison:
+        plot_q3_implementation_gap(comparison, figures)
+    names = ['Deterministic_DP'] + [path.stem for path, data in saved if data.get('solution_available')]
+    scenarios, hourly = {}, {}
+    for name in names:
+        scenario_path = folder / name / 'scenario_metrics.csv'
+        hourly_path = folder / name / 'hourly_metrics.csv'
+        if not scenario_path.is_file() or not hourly_path.is_file():
+            print(f'{name}: detailed postprocessing CSVs missing; skipping detailed figures for this run')
+            continue
+        with scenario_path.open(encoding='utf-8', newline='') as stream:
+            scenarios[name] = list(csv.DictReader(stream))
+        with hourly_path.open(encoding='utf-8', newline='') as stream:
+            hourly[name] = list(csv.DictReader(stream))
+    if scenarios:
+        plot_q3_cost_distribution(scenarios, figures)
+        plot_q3_manager_surplus(scenarios, figures)
+        plot_q3_cost_breakdown(scenarios, figures)
+        plot_q3_import_profiles(hourly, figures)
+        plot_q3_congestion_heatmap(hourly, figures)
+    else:
+        print('No detailed Q3 results found; run --q3-postprocess first for OOS figures.')
 
 
 if __name__ == "__main__":
