@@ -344,30 +344,75 @@ to those same prices under uncertain reference-load profiles:
 
 ```bash
 python main.py --model DP --day d1
-python main.py --q3-evaluate --day d1 --q3-scenario-count 5 --q3-seed 1
+python main.py --q3-evaluate --day d1 --q3-scenario-count 1 --q3-seed 1 --q3-response-mode all
+python main.py --q3-evaluate --day d1 --q3-scenario-count 5 --q3-seed 1 --q3-response-mode all
+python main.py --q3-evaluate --day d1 --q3-scenario-count 100 --q3-seed 1 --q3-response-mode all
 ```
 
-The second command reads the saved DP prices; it does not solve DP again. It
-generates equiprobable joint preference scenarios using the selected day's
-reference profile and uncertainty rules, then solves one independent fixed-price
-LP per member and scenario. Only the reference profile is uncertain; the
-disutility coefficient remains at its baseline value. A scenario count of one
-intentionally means the unperturbed baseline (`theta = 1`), not a random draw.
-Any positive scenario count is supported, including 1, 5, 10 and 100.
+The evaluation commands read saved DP prices; they do not solve DP again.
+`--q3-response-mode` accepts `independent`, `optimistic`, `pessimistic`, `both`,
+or `all`. `both` preserves its original meaning (independent plus optimistic);
+`all` evaluates all three methods using identical prices and scenario
+realizations.
+One scenario intentionally means the unperturbed nominal case (`theta = 1`),
+while larger counts generate equiprobable joint preference scenarios. Only the
+reference profile is uncertain; the disutility coefficient remains at baseline.
 
-The evaluator checks member load, energy, PV, battery, SOC and individual
-connection constraints, reconstructs member objectives, and reports scenario
-community costs and capacity exceedance at the single netted community meter.
-Scenario-weighted objective and capacity-exceedance summaries are also included.
-Results are written to
-results/<community>/<day>/Q3/fixed_price/<experiment>/results.json; this includes
-member schedules and metrics for reuse. The reusable evaluation function in
-`src/analysis.py` performs no file I/O and accepts any fixed price vector,
-including prices supplied by later stochastic models. This evaluates fixed
-prices only; it does not implement stochastic bilevel optimization. Consumer
-LPs can have multiple optimal schedules, so the independently selected
-responses (and their aggregate cap outcome) may differ from the deterministic
-DP dispatch even when individual member objectives match.
+Each evaluation first solves every consumer's independent fixed-price LP once
+to obtain its minimum objective. The optimistic and pessimistic methods then
+minimize and maximize, respectively, community cost over schedules whose
+individual objectives are within the configured `1e-6` DKK optimal-face
+tolerance. Both enforce exact community import/export and feeder exceedance;
+the pessimistic method also enforces exact absolute load deviation. Budget
+balance and individual rationality are reported as outcomes, not added as
+constraints. The independent method retains solver-selected individual
+schedules as a comparison. Non-optimal community-response solves are reported
+as failures; feasible incumbents are not labelled as proven optima. Scenario
+results include solver status, runtime, objective, bound, and MIP gap.
+Scenario and probability-weighted cost differences report independent minus
+optimistic, pessimistic minus independent, and the full pessimistic-minus-
+optimistic tie-breaking range.
+The numerical face tolerance defaults to `1e-6` DKK and can be changed with
+`--q3-optimal-face-tolerance`.
+
+Each method writes `results.json`, `evaluation_metadata.json`, and
+scenario-level, hourly, member, member-hourly, and summary CSV files under
+`results/<community>/<day>/Q3/fixed_price/<experiment>/<response_method>/`.
+The nominal `theta = 1` evaluation is saved separately under
+`Q3/fixed_price/nominal/`. Existing independent result files are not
+overwritten. The reusable evaluator in `src/analysis.py` performs no file I/O
+and accepts any fixed price vector, including saved stochastic prices.
+
+Evaluate saved deterministic and stochastic price vectors on the common
+100-scenario out-of-sample set without rerunning the pricing models:
+
+```bash
+python main.py --q3-postprocess --day d1 --q3-response-mode all
+```
+
+Postprocessing writes distinct method subdirectories under
+`results/<community>/<day>/Q3/postprocessing/`; IR outcomes continue to use
+the existing scenario-specific Model R benchmark. These are fixed-price
+out-of-sample evaluations, not reproductions of stochastic in-sample objectives
+that include cross-scenario financial or risk constraints.
+
+Generate the reusable fixed-price response figures from existing exports only
+(no optimization or postprocessing run):
+
+```bash
+python main.py --q3-plots --q3-plot-scope fixed-price-responses --day d1 --q3-scenario-count 100 --q3-seed 2026
+```
+
+The command reads
+`results/<community>/<day>/Q3/fixed_price/uncertain_N100_seed2026/` and writes
+the four response figures under
+`results/<community>/<day>/Q3/figures/fixed_price/uncertain_N100_seed2026/`,
+each as PDF and 300-dpi PNG. The plots validate matching scenarios,
+probabilities, and evaluation settings across response methods. Expected values
+are probability-weighted; hourly percentile bands use empirical percentiles
+for equal scenario weights and weighted inverse-CDF quantiles otherwise. The
+default `--q3-plots` behavior remains the existing postprocessing figures;
+`--q3-plot-scope all` generates both sets.
 
 ### 1.8 Question 3: Stochastic solution warm starts
 

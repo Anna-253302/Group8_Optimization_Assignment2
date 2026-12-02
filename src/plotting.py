@@ -2,9 +2,13 @@
 
 from pathlib import Path
 from functools import wraps
+import csv
+import json
+from collections.abc import Mapping
 
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 from matplotlib.transforms import Bbox
 
 
@@ -17,6 +21,24 @@ REPORT_STYLE = {'font.family':'DejaVu Sans', 'font.size':9, 'axes.labelsize':9, 
 # Figure 5's approved PDF width. All report PDFs use this width so inclusion at
 # the same LaTeX width also gives the same printed label/tick/legend sizes.
 REPORT_EXPORT_WIDTH_IN = 476.4 / 72
+Q3_RESPONSE_ORDER = ('optimistic', 'independent', 'pessimistic')
+Q3_RESPONSE_LABELS = {
+    'optimistic': 'Optimistic',
+    'independent': 'Independent',
+    'pessimistic': 'Pessimistic',
+}
+Q3_RESPONSE_COLORS = {
+    'optimistic': '#0072B2',
+    'independent': '#E69F00',
+    'pessimistic': '#009E73',
+}
+Q3_COST_COMPONENTS = (
+    ('energy_market_DKK', 'Electricity market cost'),
+    ('grid_tariffs_DKK', 'Grid tariffs'),
+    ('pv_production_DKK', 'PV production cost'),
+    ('disutility_DKK', 'Disutility'),
+    ('congestion_penalty_DKK', 'Congestion penalty'),
+)
 
 
 def _report_style(function):
@@ -43,7 +65,7 @@ def _dp_key(label):
     return 'cap_only'
 
 
-def _save_report_figure(fig, output_dir, stem):
+def _save_report_figure(fig, output_dir, stem, *, dpi=220):
     """Export with fixed physical width; fonts retain Figure 5's printed size."""
     folder=Path(output_dir);folder.mkdir(parents=True,exist_ok=True)
     fig.canvas.draw()
@@ -54,7 +76,7 @@ def _save_report_figure(fig, output_dir, stem):
     bounds=Bbox.from_extents(center-REPORT_EXPORT_WIDTH_IN/2,tight.y0-.1,
                             center+REPORT_EXPORT_WIDTH_IN/2,tight.y1+.1)
     for ext in ('pdf','png'):
-        fig.savefig(folder/f'{stem}.{ext}',dpi=220,bbox_inches=bounds,pad_inches=0)
+        fig.savefig(folder/f'{stem}.{ext}',dpi=dpi,bbox_inches=bounds,pad_inches=0)
     plt.close(fig)
 
 
@@ -496,6 +518,417 @@ def _q3_equal_probabilities(rows):
         raise ValueError('Scenario probabilities must sum to one')
     if not np.allclose(weights, weights[0], atol=1e-9, rtol=0):
         raise ValueError('This distribution plot requires equally weighted scenarios')
+
+
+def _q3_read_csv(path, method, name, *, optional=False):
+    if not path.is_file():
+        if optional:
+            return []
+        raise FileNotFoundError(f'{method}: required {name} not found at {path}')
+    with path.open(encoding='utf-8', newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    if not rows and not optional:
+        raise ValueError(f'{method}: {name} is empty')
+    return rows
+
+
+def _q3_plot_number(row, field, context):
+    try:
+        value = float(row[field])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f'{context}: missing or invalid {field}') from error
+    if not np.isfinite(value):
+        raise ValueError(f'{context}: nonfinite {field}')
+    return value
+
+
+def _q3_validate_fixed_price_method(method, folder):
+    metadata_path = folder / 'evaluation_metadata.json'
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f'{method}: required metadata not found at {metadata_path}')
+    with metadata_path.open(encoding='utf-8') as stream:
+        metadata = json.load(stream)
+    if metadata.get('response_method') != method:
+        raise ValueError(f'{method}: response method does not match evaluation metadata')
+
+    scenario_rows = _q3_read_csv(folder / 'scenario_metrics.csv', method, 'scenario_metrics.csv')
+    hourly_rows = _q3_read_csv(folder / 'hourly_metrics.csv', method, 'hourly_metrics.csv')
+    summary_rows = _q3_read_csv(
+        folder / 'summary_metrics.csv', method, 'summary_metrics.csv', optional=True
+    )
+    raw_ids = metadata.get('scenario_ids')
+    if not isinstance(raw_ids, list):
+        raise ValueError(f'{method}: metadata has no scenario ID list')
+    expected_ids = [str(value) for value in raw_ids]
+    if not expected_ids or len(expected_ids) != len(set(expected_ids)):
+        raise ValueError(f'{method}: metadata has missing or duplicate scenario IDs')
+    try:
+        scenario_count = int(metadata['scenario_count'])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f'{method}: metadata has an invalid scenario count') from error
+    if scenario_count != len(expected_ids):
+        raise ValueError(f'{method}: metadata scenario count does not match its IDs')
+
+    metadata_probabilities = metadata.get('scenario_probabilities')
+    if not isinstance(metadata_probabilities, dict):
+        raise ValueError(f'{method}: metadata has no scenario probability mapping')
+    try:
+        probabilities = {
+            sid: float(metadata_probabilities[sid]) for sid in expected_ids
+        }
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f'{method}: metadata scenario probabilities are incomplete') from error
+    weights = np.array([probabilities[sid] for sid in expected_ids], dtype=float)
+    if (not np.all(np.isfinite(weights)) or np.any(weights < 0)
+            or not np.isclose(weights.sum(), 1, atol=1e-9, rtol=0)):
+        raise ValueError(f'{method}: invalid scenario probabilities in metadata')
+
+    scenarios_by_id = {}
+    for row in scenario_rows:
+        sid = str(row.get('scenario_id', ''))
+        if not sid or sid in scenarios_by_id:
+            raise ValueError(f'{method}: missing or duplicate scenario row for ID {sid!r}')
+        scenarios_by_id[sid] = row
+    if set(scenarios_by_id) != set(expected_ids):
+        raise ValueError(f'{method}: scenario_metrics.csv IDs differ from metadata')
+    scenario_rows = [scenarios_by_id[sid] for sid in expected_ids]
+
+    try:
+        objective_tolerance = float(metadata['objective_reconstruction_tolerance_DKK'])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f'{method}: metadata has no valid objective tolerance') from error
+    if not np.isfinite(objective_tolerance) or objective_tolerance < 0:
+        raise ValueError(f'{method}: invalid objective reconstruction tolerance')
+    for sid, row in zip(expected_ids, scenario_rows):
+        context = f'{method}, scenario {sid}'
+        row_probability = _q3_plot_number(row, 'probability', context)
+        if not np.isclose(row_probability, probabilities[sid], atol=1e-12, rtol=0):
+            raise ValueError(f'{context}: scenario probability differs from metadata')
+        component_sum = sum(
+            _q3_plot_number(row, field, context) for field, _ in Q3_COST_COMPONENTS
+        )
+        total = _q3_plot_number(row, 'total_community_objective_DKK', context)
+        if abs(component_sum - total) > objective_tolerance:
+            raise ValueError(
+                f'{context}: cost components sum to {component_sum:.12g} DKK, '
+                f'but exported objective is {total:.12g} DKK'
+            )
+        _q3_plot_number(row, 'manager_surplus_DKK', context)
+
+    hourly_by_id = {sid: [] for sid in expected_ids}
+    for row in hourly_rows:
+        sid = str(row.get('scenario_id', ''))
+        if sid not in hourly_by_id:
+            raise ValueError(f'{method}: hourly metrics contain unexpected scenario ID {sid!r}')
+        hourly_by_id[sid].append(row)
+    prices_by_hour = {}
+    for sid in expected_ids:
+        context = f'{method}, scenario {sid}'
+        rows = hourly_by_id[sid]
+        try:
+            hours = [int(row['hour']) for row in rows]
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f'{context}: hourly metrics contain an invalid hour') from error
+        if sorted(hours) != list(range(1, 25)):
+            raise ValueError(f'{context}: hourly metrics must contain each hour 1–24 exactly once')
+        for row in rows:
+            hour_context = f'{context}, hour {row["hour"]}'
+            if not np.isclose(
+                _q3_plot_number(row, 'probability', hour_context),
+                probabilities[sid], atol=1e-12, rtol=0,
+            ):
+                raise ValueError(f'{hour_context}: hourly probability differs from metadata')
+            _q3_plot_number(row, 'community_import_kW', hour_context)
+            _q3_plot_number(row, 'capacity_limit_kW', hour_context)
+            price = _q3_plot_number(row, 'internal_price_DKK_per_kWh', hour_context)
+            hour = int(row['hour'])
+            if hour in prices_by_hour and not np.isclose(
+                price, prices_by_hour[hour], atol=1e-12, rtol=0,
+            ):
+                raise ValueError(f'{hour_context}: fixed price varies across scenarios')
+            prices_by_hour[hour] = price
+
+    if summary_rows:
+        if len(summary_rows) != 1:
+            raise ValueError(f'{method}: summary_metrics.csv must contain one evaluation row')
+        summary = summary_rows[0]
+        if 'expected_community_objective_DKK' in summary:
+            reconstructed_expected = sum(
+                probabilities[sid] * _q3_plot_number(
+                    row, 'total_community_objective_DKK', f'{method}, scenario {sid}'
+                )
+                for sid, row in zip(expected_ids, scenario_rows)
+            )
+            exported_expected = _q3_plot_number(
+                summary, 'expected_community_objective_DKK', f'{method} summary'
+            )
+            if abs(reconstructed_expected - exported_expected) > objective_tolerance:
+                raise ValueError(
+                    f'{method}: probability-weighted scenario objective '
+                    f'{reconstructed_expected:.12g} DKK differs from summary '
+                    f'{exported_expected:.12g} DKK'
+                )
+
+    return {
+        'metadata': metadata,
+        'scenario_rows': scenario_rows,
+        'hourly_rows': hourly_rows,
+        'summary_rows': summary_rows,
+        'scenario_ids': expected_ids,
+        'probabilities': probabilities,
+        'prices_by_hour': prices_by_hour,
+    }
+
+
+def load_q3_response_plot_data(evaluation_dir):
+    """Load and validate matched fixed-price response exports for all three methods."""
+    root = Path(evaluation_dir)
+    methods = {
+        method: _q3_validate_fixed_price_method(method, root / method)
+        for method in Q3_RESPONSE_ORDER
+    }
+    reference_metadata = methods[Q3_RESPONSE_ORDER[0]]['metadata']
+    shared_settings = (
+        'community', 'day', 'price_source', 'response_mode', 'scenario_count', 'seed',
+        'scenario_ids', 'optimal_face_tolerance_DKK', 'constraint_tolerance',
+        'objective_reconstruction_tolerance_DKK',
+    )
+    for field in shared_settings:
+        if field not in reference_metadata:
+            raise ValueError(f'{Q3_RESPONSE_ORDER[0]}: metadata is missing evaluation setting {field}')
+    for method in Q3_RESPONSE_ORDER[1:]:
+        metadata = methods[method]['metadata']
+        for field in shared_settings:
+            if field not in metadata:
+                raise ValueError(f'{method}: metadata is missing evaluation setting {field}')
+            reference = reference_metadata.get(field)
+            candidate = metadata.get(field)
+            if isinstance(reference, (int, float)) and isinstance(candidate, (int, float)):
+                matches = np.isclose(reference, candidate, atol=1e-12, rtol=0)
+            else:
+                matches = reference == candidate
+            if not matches:
+                raise ValueError(
+                    f'{method}: evaluation setting {field} differs from '
+                    f'{Q3_RESPONSE_ORDER[0]}'
+                )
+        if methods[method]['scenario_ids'] != methods[Q3_RESPONSE_ORDER[0]]['scenario_ids']:
+            raise ValueError(f'{method}: scenario IDs differ from other response methods')
+        for sid in methods[Q3_RESPONSE_ORDER[0]]['scenario_ids']:
+            if not np.isclose(
+                methods[method]['probabilities'][sid],
+                methods[Q3_RESPONSE_ORDER[0]]['probabilities'][sid],
+                atol=1e-12, rtol=0,
+            ):
+                raise ValueError(f'{method}: scenario probabilities differ for ID {sid}')
+        reference_prices = methods[Q3_RESPONSE_ORDER[0]]['prices_by_hour']
+        candidate_prices = methods[method]['prices_by_hour']
+        if set(reference_prices) != set(candidate_prices) or any(
+            not np.isclose(
+                candidate_prices[hour], reference_prices[hour], atol=1e-12, rtol=0,
+            )
+            for hour in reference_prices
+        ):
+            raise ValueError(f'{method}: fixed-price vector differs from other response methods')
+    return {'evaluation_dir': root, 'settings': reference_metadata, 'methods': methods}
+
+
+def _q3_response_plot_data(evaluation_data):
+    if isinstance(evaluation_data, (str, Path)):
+        return load_q3_response_plot_data(evaluation_data)
+    if isinstance(evaluation_data, Mapping):
+        methods = evaluation_data.get('methods')
+        if isinstance(methods, Mapping) and all(
+            method in methods for method in Q3_RESPONSE_ORDER
+        ):
+            return evaluation_data
+    raise TypeError('Expected an evaluation directory or loaded Q3 response plot data')
+
+
+def _q3_response_weights(method_data):
+    return np.array(
+        [method_data['probabilities'][sid] for sid in method_data['scenario_ids']],
+        dtype=float,
+    )
+
+
+@_report_style
+def plot_q3_response_cost_decomposition(evaluation_data, output_dir):
+    """Plot expected community cost components for all fixed-price responses."""
+    data = _q3_response_plot_data(evaluation_data)
+    expected_components = np.zeros((len(Q3_RESPONSE_ORDER), len(Q3_COST_COMPONENTS)))
+    expected_totals = np.zeros(len(Q3_RESPONSE_ORDER))
+    tolerance = float(data['settings'].get('objective_reconstruction_tolerance_DKK', 1e-5))
+    for index, method in enumerate(Q3_RESPONSE_ORDER):
+        method_data = data['methods'][method]
+        rows = method_data['scenario_rows']
+        weights = _q3_response_weights(method_data)
+        for component_index, (field, _) in enumerate(Q3_COST_COMPONENTS):
+            values = np.array([
+                _q3_plot_number(row, field, f'{method} expected cost')
+                for row in rows
+            ])
+            expected_components[index, component_index] = weights @ values
+        totals = np.array([
+            _q3_plot_number(row, 'total_community_objective_DKK', f'{method} expected cost')
+            for row in rows
+        ])
+        expected_totals[index] = weights @ totals
+        if abs(expected_components[index].sum() - expected_totals[index]) > tolerance:
+            raise ValueError(f'{method}: expected cost components do not sum to the expected objective')
+
+    fig, ax = plt.subplots(figsize=(6.3, 3.4), layout='constrained')
+    fig.patch.set_facecolor('white')
+    ax.set_facecolor('white')
+    x = np.arange(len(Q3_RESPONSE_ORDER))
+    positive = np.zeros(len(Q3_RESPONSE_ORDER))
+    negative = positive.copy()
+    component_colors = ('#4477AA', '#EE6677', '#228833', '#CCBB44', '#AA3377')
+    for index, (_, label) in enumerate(Q3_COST_COMPONENTS):
+        values = expected_components[:, index]
+        bottoms = np.where(values >= 0, positive, negative)
+        ax.bar(x, values, bottom=bottoms, color=component_colors[index], label=label)
+        positive += np.maximum(values, 0)
+        negative += np.minimum(values, 0)
+    for index, total in enumerate(expected_totals):
+        stack_top = positive[index] if positive[index] else negative[index]
+        ax.annotate(
+            f'{total:.1f}', (x[index], stack_top), xytext=(0, 4),
+            textcoords='offset points', ha='center', va='bottom', fontsize=8,
+        )
+    ax.axhline(0, color='#444444', lw=.8)
+    ax.set_xticks(x, [Q3_RESPONSE_LABELS[name] for name in Q3_RESPONSE_ORDER])
+    ax.set_ylabel('Expected community cost [DKK/day]')
+    ax.grid(axis='y', alpha=.17)
+    ax.set_axisbelow(True)
+    ax.margins(y=.16)
+    ax.legend(ncol=2, loc='upper left', frameon=False)
+    _save_report_figure(fig, output_dir, 'q3_response_cost_decomposition', dpi=300)
+
+
+def _q3_weighted_empirical_quantile(values, weights, quantile):
+    order = np.argsort(values)
+    cumulative = np.cumsum(weights[order])
+    index = min(int(np.searchsorted(cumulative, quantile, side='left')), len(order) - 1)
+    return values[order[index]]
+
+
+@_report_style
+def plot_q3_response_import_profiles(evaluation_data, output_dir):
+    """Plot weighted mean imports and 5th–95th percentile scenario bands."""
+    data = _q3_response_plot_data(evaluation_data)
+    fig, ax = plt.subplots(figsize=(6.3, 3.5), layout='constrained')
+    fig.patch.set_facecolor('white')
+    ax.set_facecolor('white')
+    reference_hours = reference_capacity = None
+    for method in Q3_RESPONSE_ORDER:
+        rows = data['methods'][method]['hourly_rows']
+        hours, imports, weights = _q3_hourly_matrix(rows, 'community_import_kW')
+        _, capacities, _ = _q3_hourly_matrix(rows, 'capacity_limit_kW')
+        if not np.array_equal(hours, np.arange(1, 25)):
+            raise ValueError(f'{method}: hourly import profile must cover hours 1–24')
+        if not np.allclose(capacities, capacities[0], atol=1e-9, rtol=0):
+            raise ValueError(f'{method}: capacity limit varies across scenarios')
+        capacity = capacities[0]
+        if reference_hours is not None and (
+            not np.array_equal(hours, reference_hours)
+            or not np.allclose(capacity, reference_capacity, atol=1e-9, rtol=0)
+        ):
+            raise ValueError('Response methods have different hours or capacity limits')
+        reference_hours, reference_capacity = hours, capacity
+        color = Q3_RESPONSE_COLORS[method]
+        mean_import = weights @ imports
+        if np.allclose(weights, weights[0], atol=1e-12, rtol=0):
+            lower, upper = np.percentile(imports, [5, 95], axis=0)
+        else:
+            lower = np.array([
+                _q3_weighted_empirical_quantile(imports[:, hour], weights, .05)
+                for hour in range(imports.shape[1])
+            ])
+            upper = np.array([
+                _q3_weighted_empirical_quantile(imports[:, hour], weights, .95)
+                for hour in range(imports.shape[1])
+            ])
+        ax.fill_between(hours, lower, upper, color=color, alpha=.14, linewidth=0)
+        ax.plot(hours, mean_import, color=color, lw=1.7, label=Q3_RESPONSE_LABELS[method])
+    if reference_hours is None:
+        raise ValueError('No hourly response metrics are available')
+    ax.plot(reference_hours, reference_capacity, '--', color='#444444', lw=1,
+            label='DSO capacity limit')
+    ax.set(xlabel='Hour of day', ylabel='Community import [kW]', xlim=(1, 24))
+    ax.set_xticks([1, 4, 7, 10, 13, 16, 19, 22, 24])
+    ax.grid(axis='y', alpha=.17)
+    ax.set_axisbelow(True)
+    handles, labels = ax.get_legend_handles_labels()
+    handles.insert(3, Patch(facecolor='#777777', alpha=.18, label='5th–95th percentile band'))
+    labels.insert(3, '5th–95th percentile band')
+    ax.legend(handles, labels, ncol=2, frameon=False)
+    _save_report_figure(fig, output_dir, 'q3_response_import_profiles', dpi=300)
+
+
+def _plot_q3_response_distribution(evaluation_data, output_dir, *, field, ylabel, stem,
+                                   zero_reference=False):
+    """Use empirical boxplot statistics and probability-weighted expected markers."""
+    data = _q3_response_plot_data(evaluation_data)
+    values = []
+    expected = []
+    for method in Q3_RESPONSE_ORDER:
+        method_data = data['methods'][method]
+        rows = method_data['scenario_rows']
+        weights = _q3_response_weights(method_data)
+        samples = np.array([
+            _q3_plot_number(row, field, f'{method} distribution')
+            for row in rows
+        ])
+        values.append(samples)
+        expected.append(float(weights @ samples))
+
+    fig, ax = plt.subplots(figsize=(6.3, 3.4), layout='constrained')
+    fig.patch.set_facecolor('white')
+    ax.set_facecolor('white')
+    boxplot = ax.boxplot(
+        values, whis=1.5, showfliers=True, patch_artist=True,
+        medianprops={'color': '#222222', 'linewidth': 1.2},
+        flierprops={'marker': 'o', 'markersize': 2.8, 'markerfacecolor': '#666666',
+                    'markeredgecolor': '#666666', 'alpha': .55},
+    )
+    for patch, method in zip(boxplot['boxes'], Q3_RESPONSE_ORDER):
+        patch.set_facecolor(Q3_RESPONSE_COLORS[method])
+        patch.set_alpha(.55)
+        patch.set_edgecolor(Q3_RESPONSE_COLORS[method])
+    ax.scatter(
+        np.arange(1, len(Q3_RESPONSE_ORDER) + 1), expected,
+        marker='D', s=26, facecolor='white', edgecolor='#222222', linewidth=.9,
+        zorder=4, label='Probability-weighted expected value',
+    )
+    if zero_reference:
+        ax.axhline(0, color='#444444', linestyle='--', lw=1, label='Budget balance')
+    ax.set_xticks(
+        np.arange(1, len(Q3_RESPONSE_ORDER) + 1),
+        [Q3_RESPONSE_LABELS[name] for name in Q3_RESPONSE_ORDER],
+    )
+    ax.set_ylabel(ylabel)
+    ax.grid(axis='y', alpha=.17)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, loc='best')
+    _save_report_figure(fig, output_dir, stem, dpi=300)
+
+
+def plot_q3_response_cost_distribution(evaluation_data, output_dir):
+    """Plot community-cost distributions and probability-weighted expectations."""
+    _plot_q3_response_distribution(
+        evaluation_data, output_dir, field='total_community_objective_DKK',
+        ylabel='Community cost [DKK/day]', stem='q3_response_cost_distribution',
+    )
+
+
+def plot_q3_response_manager_surplus(evaluation_data, output_dir):
+    """Plot manager-surplus distributions and the budget-balance reference."""
+    _plot_q3_response_distribution(
+        evaluation_data, output_dir, field='manager_surplus_DKK',
+        ylabel='Manager surplus [DKK/day]', stem='q3_response_manager_surplus',
+        zero_reference=True,
+    )
 
 
 @_report_style
