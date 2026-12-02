@@ -11,7 +11,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -22,6 +22,7 @@ from .model import (
     ReferenceResult,
     CommunityResult,
     solve_fixed_price_member,
+    solve_fixed_price_community_response,
 )
 
 
@@ -1551,6 +1552,36 @@ def _fixed_price_member_metrics(
         value = float(np.max(np.maximum(np.asarray(amount, dtype=float), 0.0)))
         violations[label] = value
 
+    reconstructed_deviation = np.abs(load - reference)
+    deviation_residual = deviation - reconstructed_deviation
+    deviation_difference = np.abs(deviation_residual)
+    deviation_error = float(np.max(deviation_difference))
+    if deviation_error > tolerance:
+        t = int(np.argmax(deviation_difference))
+        direction = (
+            "solver absolute deviation exceeds reconstructed absolute deviation"
+            if deviation_residual[t] > 0
+            else "solver absolute deviation is below reconstructed absolute deviation"
+        )
+        solver_tolerance = result.solver_feasibility_tolerance
+        solver_tolerance_text = (
+            f"{solver_tolerance:.17g}"
+            if solver_tolerance is not None
+            else "unavailable"
+        )
+        raise ValueError(
+            f"Scenario {scenario_id}, consumer {cid}, hour {t + 1}: absolute "
+            "load deviation mismatch; "
+            f"optimized load={load[t]:.17g} kW; "
+            f"reference load={reference[t]:.17g} kW; "
+            f"solver absolute deviation variable={deviation[t]:.17g} kW; "
+            f"reconstructed absolute deviation={reconstructed_deviation[t]:.17g} kW; "
+            f"absolute difference={deviation_error:.17g} kW; "
+            f"direction={direction}; "
+            f"validation tolerance={tolerance:.17g} kW; "
+            f"Gurobi FeasibilityTol={solver_tolerance_text}"
+        )
+
     record("hourly load lower bound", lower - load)
     record("hourly load upper bound", load - upper)
     record(
@@ -1559,7 +1590,7 @@ def _fixed_price_member_metrics(
     )
     record("nonnegative PV generation", -pv)
     record("PV availability", pv - pv_available)
-    record("absolute load deviation", np.abs(deviation - np.abs(load - reference)))
+    violations["absolute load deviation"] = deviation_error
     record("nonnegative deviation", -deviation)
     record("member import", -imports)
     record("member export", -exports)
@@ -1652,20 +1683,32 @@ def evaluate_fixed_prices_under_uncertainty(
     prices: np.ndarray,
     scenarios: Sequence[Mapping],
     *,
+    response_mode: str = "independent",
+    optimal_face_tolerance_DKK: float = 1e-6,
     tolerance: float = 1e-6,
     objective_tolerance: float = 1e-5,
+    evaluation_context: str = "fixed-price evaluation",
 ) -> dict:
-    """Evaluate independent consumer responses and community outcomes at fixed prices.
+    """Evaluate independent and requested community responses at fixed prices.
 
     Scenarios contain ``id``, ``probability``, and ``members`` (an iterable or
-    consumer-ID mapping of scenario-specific :class:`InputData`). Prices are
-    not optimized here. The community meter nets member exchanges before
-    calculating imports, exports, tariffs, and capacity exceedance.
+    consumer-ID mapping of scenario-specific :class:`InputData`). Independent
+    responses remain the legacy top-level result; evaluated response methods
+    are also available under each scenario's ``responses`` mapping.
     """
+    if response_mode not in {
+        "independent", "optimistic", "pessimistic", "both", "all"
+    }:
+        raise ValueError(
+            "response_mode must be 'independent', 'optimistic', 'pessimistic', "
+            "'both', or 'all'"
+        )
     if not np.isfinite(tolerance) or tolerance <= 0:
         raise ValueError("Constraint tolerance must be finite and positive")
     if not np.isfinite(objective_tolerance) or objective_tolerance <= 0:
         raise ValueError("Objective tolerance must be finite and positive")
+    if not np.isfinite(optimal_face_tolerance_DKK) or optimal_face_tolerance_DKK < 0:
+        raise ValueError("Optimal-face tolerance must be finite and nonnegative")
     if not community.members:
         raise ValueError("Community must contain at least one member")
 
@@ -1773,18 +1816,80 @@ def evaluate_fixed_prices_under_uncertainty(
     if not np.isfinite(beta) or not np.isfinite(penalty_rate):
         raise ValueError("Community tariff discount and penalty must be finite")
 
-    evaluated = []
+    component_names = (
+        "energy_market_DKK",
+        "grid_tariffs_DKK",
+        "pv_production_DKK",
+        "disutility_DKK",
+        "congestion_penalty_DKK",
+    )
+    response_methods = ["independent"]
+    if response_mode in {"optimistic", "both", "all"}:
+        response_methods.append("optimistic")
+    if response_mode in {"pessimistic", "all"}:
+        response_methods.append("pessimistic")
     weighted_components = {
-        "energy_market_DKK": 0.0,
-        "grid_tariffs_DKK": 0.0,
-        "pv_production_DKK": 0.0,
-        "disutility_DKK": 0.0,
-        "congestion_penalty_DKK": 0.0,
+        method: dict.fromkeys(component_names, 0.0)
+        for method in response_methods
     }
-    expected_exceedance_kWh = 0.0
-    cap_violation_probability = 0.0
+    expected_exceedance_kWh = dict.fromkeys(response_methods, 0.0)
+    cap_violation_probability = dict.fromkeys(response_methods, 0.0)
+    expected_community_objectives = dict.fromkeys(response_methods, 0.0)
+    total_solver_runtime_seconds = {
+        method: 0.0 for method in response_methods if method != "independent"
+    }
+    evaluated = []
 
-    for scenario, scenario_id, probability, members_by_id in prepared:
+    def build_community_metrics(results, metrics):
+        aggregate_net = np.sum(
+            [results[cid].net_exchange_kW for cid in community_ids],
+            axis=0,
+        )
+        community_import = np.maximum(aggregate_net, 0.0)
+        community_export = np.maximum(-aggregate_net, 0.0)
+        exceedance = np.maximum(community_import - capacity, 0.0)
+        energy_market = float(np.sum(day_ahead_prices * aggregate_net))
+        grid_tariffs = float(
+            (1.0 - beta)
+            * np.sum(
+                reference.import_tariff * community_import
+                + reference.export_tariff * community_export
+            )
+        )
+        pv_cost = float(sum(
+            metrics[cid]["pv_production_cost_DKK"] for cid in community_ids
+        ))
+        disutility = float(sum(
+            metrics[cid]["disutility_cost_DKK"] for cid in community_ids
+        ))
+        congestion_penalty = float(np.sum(exceedance) * penalty_rate)
+        components = {
+            "energy_market_DKK": energy_market,
+            "grid_tariffs_DKK": grid_tariffs,
+            "pv_production_DKK": pv_cost,
+            "disutility_DKK": disutility,
+            "congestion_penalty_DKK": congestion_penalty,
+        }
+        congested = bool(np.any(exceedance > tolerance))
+        return {
+            "community_net_exchange_kW": aggregate_net,
+            "community_import_kW": community_import,
+            "community_export_kW": community_export,
+            "capacity_limit_kW": capacity.copy(),
+            "capacity_exceedance_kW": exceedance,
+            "peak_community_import_kW": float(np.max(community_import)),
+            "maximum_capacity_exceedance_kW": float(np.max(exceedance)),
+            "capacity_exceedance_kWh": float(np.sum(exceedance)),
+            "congested_hours": int(np.count_nonzero(exceedance > tolerance)),
+            "capacity_satisfied": not congested,
+            "daily_import_kWh": float(np.sum(community_import)),
+            "daily_export_kWh": float(np.sum(community_export)),
+            "daily_net_import_kWh": float(np.sum(aggregate_net)),
+            "objective_components_DKK": components,
+            "total_objective_DKK": float(sum(components.values())),
+        }
+
+    for scenario_index, (scenario, scenario_id, probability, members_by_id) in enumerate(prepared):
         member_results = {}
         member_metrics = {}
         for cid in community_ids:
@@ -1805,90 +1910,425 @@ def evaluate_fixed_prices_under_uncertainty(
                 objective_tolerance=objective_tolerance,
             )
 
-        aggregate_net = np.sum(
-            [member_results[cid].net_exchange_kW for cid in community_ids],
-            axis=0,
-        )
-        community_import = np.maximum(aggregate_net, 0.0)
-        community_export = np.maximum(-aggregate_net, 0.0)
-        exceedance = np.maximum(community_import - capacity, 0.0)
-        dt_hours = 1.0
-        energy_market = float(
-            np.sum(day_ahead_prices * aggregate_net) * dt_hours
-        )
-        grid_tariffs = float(
-            (1.0 - beta)
-            * np.sum(
-                reference.import_tariff * community_import
-                + reference.export_tariff * community_export
+        independent_community = build_community_metrics(member_results, member_metrics)
+        independent_record = {
+            "member_results": member_results,
+            "members": member_metrics,
+            "community": independent_community,
+        }
+        responses = {"independent": independent_record}
+
+        if len(response_methods) > 1:
+            minimum_objectives = {
+                cid: float(member_results[cid].objective_DKK)
+                for cid in community_ids
+            }
+            scenario_community = replace(
+                community, members=[members_by_id[cid] for cid in community_ids]
             )
-            * dt_hours
+            for method in ("optimistic", "pessimistic"):
+                if method not in response_methods:
+                    continue
+                community_response = solve_fixed_price_community_response(
+                    scenario_community,
+                    prices,
+                    minimum_objectives,
+                    response_mode=method,
+                    optimal_face_tolerance_DKK=optimal_face_tolerance_DKK,
+                    terminal_soc="cyclic",
+                    verbose=False,
+                )
+                response_members = {}
+                for cid in community_ids:
+                    result = community_response.member_results[cid]
+                    response_members[cid] = _fixed_price_member_metrics(
+                        members_by_id[cid],
+                        result,
+                        prices,
+                        scenario_id,
+                        tolerance=tolerance,
+                        objective_tolerance=objective_tolerance,
+                    )
+                    objective_difference = (
+                        result.objective_DKK - minimum_objectives[cid]
+                    )
+                    if (
+                        objective_difference < -1e-6
+                        or objective_difference
+                        > optimal_face_tolerance_DKK + 1e-6
+                    ):
+                        raise ValueError(
+                            f"Scenario {scenario_id}, consumer {cid}: {method} "
+                            "objective differs from the independent optimum by "
+                            f"{objective_difference:.9g} DKK"
+                        )
+
+                response_community = build_community_metrics(
+                    community_response.member_results, response_members
+                )
+                solver_imports = np.asarray(
+                    community_response.community_import_kW, dtype=float
+                )
+                solver_exports = np.asarray(
+                    community_response.community_export_kW, dtype=float
+                )
+                solver_exceedance_values = np.asarray(
+                    community_response.community_exceedance_kW, dtype=float
+                )
+                solver_energy_market = float(
+                    np.sum(day_ahead_prices * (solver_imports - solver_exports))
+                )
+                solver_grid_tariffs = float(
+                    (1.0 - beta)
+                    * np.sum(
+                        reference.import_tariff * solver_imports
+                        + reference.export_tariff * solver_exports
+                    )
+                )
+                solver_pv_production = float(
+                    sum(
+                        members_by_id[cid].pv_marginal_cost
+                        * np.sum(community_response.member_results[cid].pv_kW)
+                        for cid in community_ids
+                    )
+                )
+                solver_disutility = float(
+                    sum(
+                        float(members_by_id[cid].linear_disutility)
+                        * np.sum(
+                            community_response.member_results[cid].deviation_kW
+                        )
+                        for cid in community_ids
+                    )
+                )
+                solver_congestion_penalty = float(
+                    penalty_rate * np.sum(solver_exceedance_values)
+                )
+                solver_components = {
+                    "energy_market_DKK": solver_energy_market,
+                    "grid_tariffs_DKK": solver_grid_tariffs,
+                    "pv_production_DKK": solver_pv_production,
+                    "disutility_DKK": solver_disutility,
+                    "congestion_penalty_DKK": solver_congestion_penalty,
+                }
+                solver_feasibility_tolerance = (
+                    community_response.solver_feasibility_tolerance
+                )
+                solver_integrality_tolerance = (
+                    community_response.solver_integrality_tolerance
+                )
+                if (
+                    solver_feasibility_tolerance is None
+                    or solver_integrality_tolerance is None
+                ):
+                    raise RuntimeError(
+                        f"{method.capitalize()} community response omitted "
+                        "solver tolerances"
+                    )
+                maximum_metering_residual = 0.0
+                maximum_import_residual = 0.0
+                maximum_export_residual = 0.0
+                maximum_exceedance_residual = 0.0
+                for t in range(n):
+                    solver_import = float(
+                        community_response.community_import_kW[t]
+                    )
+                    reconstructed_import = float(
+                        response_community["community_import_kW"][t]
+                    )
+                    import_difference = abs(
+                        solver_import - reconstructed_import
+                    )
+                    solver_export = float(
+                        community_response.community_export_kW[t]
+                    )
+                    reconstructed_export = float(
+                        response_community["community_export_kW"][t]
+                    )
+                    export_difference = abs(
+                        solver_export - reconstructed_export
+                    )
+                    solver_exceedance = float(
+                        community_response.community_exceedance_kW[t]
+                    )
+                    reconstructed_exceedance = float(
+                        response_community["capacity_exceedance_kW"][t]
+                    )
+                    exceedance_difference = abs(
+                        solver_exceedance - reconstructed_exceedance
+                    )
+                    maximum_import_residual = max(
+                        maximum_import_residual, import_difference
+                    )
+                    maximum_export_residual = max(
+                        maximum_export_residual, export_difference
+                    )
+                    maximum_exceedance_residual = max(
+                        maximum_exceedance_residual, exceedance_difference
+                    )
+                    maximum_metering_residual = max(
+                        maximum_metering_residual,
+                        import_difference,
+                        export_difference,
+                        exceedance_difference,
+                    )
+                    if max(
+                        import_difference,
+                        export_difference,
+                        exceedance_difference,
+                    ) > tolerance:
+                        raise ValueError(
+                            f"Scenario {scenario_id}, hour {t + 1}: {method} "
+                            "community metering is inconsistent; "
+                            f"aggregate consumer net exchange="
+                            f"{response_community['community_net_exchange_kW'][t]:.17g} kW; "
+                            f"feeder capacity={capacity[t]:.17g} kW; "
+                            f"solver community import={solver_import:.17g} kW; "
+                            f"reconstructed community import={reconstructed_import:.17g} kW; "
+                            f"absolute import difference={import_difference:.17g} kW; "
+                            f"solver community export={solver_export:.17g} kW; "
+                            f"reconstructed community export={reconstructed_export:.17g} kW; "
+                            f"absolute export difference={export_difference:.17g} kW; "
+                            f"solver capacity exceedance={solver_exceedance:.17g} kW; "
+                            f"reconstructed capacity exceedance="
+                            f"{reconstructed_exceedance:.17g} kW; "
+                            f"absolute exceedance difference="
+                            f"{exceedance_difference:.17g} kW; "
+                            f"validation tolerance={tolerance:.17g} kW; "
+                            f"Gurobi FeasibilityTol="
+                            f"{solver_feasibility_tolerance:.17g}; "
+                            f"Gurobi IntFeasTol="
+                            f"{solver_integrality_tolerance:.17g}"
+                        )
+                maximum_absolute_deviation_residual = max(
+                    float(
+                        np.max(
+                            np.abs(
+                                community_response.member_results[cid].deviation_kW
+                                - np.abs(
+                                    community_response.member_results[cid].load_kW
+                                    - members_by_id[cid].reference_load
+                                )
+                            )
+                        )
+                    )
+                    for cid in community_ids
+                )
+                if not np.isclose(
+                    response_community["total_objective_DKK"],
+                    community_response.objective_DKK,
+                    atol=objective_tolerance,
+                    rtol=0,
+                ):
+                    solver_objective = float(community_response.objective_DKK)
+                    reconstructed_objective = float(
+                        response_community["total_objective_DKK"]
+                    )
+                    absolute_difference = abs(
+                        solver_objective - reconstructed_objective
+                    )
+                    objective_scale = max(
+                        abs(solver_objective), abs(reconstructed_objective)
+                    )
+                    relative_difference = (
+                        absolute_difference / objective_scale
+                        if objective_scale > 0 else 0.0
+                    )
+                    component_details = "; ".join(
+                        f"{name}: solver={solver_components[name]:.17g} DKK, "
+                        f"reconstructed="
+                        f"{response_community['objective_components_DKK'][name]:.17g} DKK, "
+                        f"absolute difference="
+                        f"{abs(solver_components[name] - response_community['objective_components_DKK'][name]):.17g} DKK"
+                        for name in component_names
+                    )
+                    best_bound = community_response.best_bound_DKK
+                    mip_gap = community_response.mip_gap
+                    best_bound_text = (
+                        f"{best_bound:.17g} DKK"
+                        if best_bound is not None else "unavailable"
+                    )
+                    mip_gap_text = (
+                        f"{mip_gap:.17g}"
+                        if mip_gap is not None else "unavailable"
+                    )
+                    raise ValueError(
+                        f"Pricing strategy/run={evaluation_context}; scenario "
+                        f"index={scenario_index}, ID={scenario_id}; response={method}; "
+                        f"solver objective={solver_objective:.17g} DKK; "
+                        f"reconstructed objective={reconstructed_objective:.17g} DKK; "
+                        f"absolute difference={absolute_difference:.17g} DKK; "
+                        f"relative difference={relative_difference:.17g} "
+                        "(absolute difference divided by the larger absolute objective); "
+                        f"validation tolerance={objective_tolerance:.17g} DKK; "
+                        f"cost components: {component_details}; "
+                        f"maximum metering residual={maximum_metering_residual:.17g} kW "
+                        f"(import={maximum_import_residual:.17g}, "
+                        f"export={maximum_export_residual:.17g}, "
+                        f"exceedance={maximum_exceedance_residual:.17g}); "
+                        f"maximum absolute-deviation residual="
+                        f"{maximum_absolute_deviation_residual:.17g} kW; "
+                        f"Gurobi FeasibilityTol="
+                        f"{solver_feasibility_tolerance:.17g}; "
+                        f"Gurobi IntFeasTol="
+                        f"{solver_integrality_tolerance:.17g}; "
+                        f"solver status={community_response.solver_status}; "
+                        f"objective bound={best_bound_text}; "
+                        f"MIP gap={mip_gap_text}"
+                    )
+                if (
+                    method == "optimistic"
+                    and response_community["total_objective_DKK"]
+                    > independent_community["total_objective_DKK"]
+                    + objective_tolerance
+                ):
+                    raise ValueError(
+                        f"Scenario {scenario_id}: optimistic community cost "
+                        "exceeds the independent response cost"
+                    )
+                if (
+                    method == "pessimistic"
+                    and response_community["total_objective_DKK"]
+                    < independent_community["total_objective_DKK"]
+                    - objective_tolerance
+                ):
+                    raise ValueError(
+                        f"Scenario {scenario_id}: pessimistic community cost "
+                        "is below the independent response cost"
+                    )
+                response_record = {
+                    "member_results": community_response.member_results,
+                    "members": response_members,
+                    "community": response_community,
+                    "solver_objective_DKK": community_response.objective_DKK,
+                    "solver_status": community_response.solver_status,
+                    "runtime_seconds": community_response.runtime_seconds,
+                    "best_objective_bound_DKK": community_response.best_bound_DKK,
+                    "mip_gap": community_response.mip_gap,
+                    "optimal_face_tolerance_DKK": optimal_face_tolerance_DKK,
+                    "optimality_proven": (
+                        community_response.solver_status == GRB.OPTIMAL
+                    ),
+                }
+                response_record["manager_accounting"] = (
+                    calculate_q3_manager_surplus(
+                        {
+                            "id": scenario_id,
+                            "members": response_members,
+                            "community": response_community,
+                        },
+                        tolerance=objective_tolerance,
+                    )
+                )
+                responses[method] = response_record
+
+        independent_record["manager_accounting"] = calculate_q3_manager_surplus(
+            {
+                "id": scenario_id,
+                "members": member_metrics,
+                "community": independent_community,
+            },
+            tolerance=objective_tolerance,
         )
-        pv_cost = float(sum(
-            member_metrics[cid]["pv_production_cost_DKK"]
-            for cid in community_ids
-        ))
-        disutility = float(sum(
-            member_metrics[cid]["disutility_cost_DKK"]
-            for cid in community_ids
-        ))
-        congestion_penalty = float(np.sum(exceedance) * penalty_rate * dt_hours)
-        objective_components = {
-            "energy_market_DKK": energy_market,
-            "grid_tariffs_DKK": grid_tariffs,
-            "pv_production_DKK": pv_cost,
-            "disutility_DKK": disutility,
-            "congestion_penalty_DKK": congestion_penalty,
-        }
-        total_objective = float(sum(objective_components.values()))
-        congested = bool(np.any(exceedance > tolerance))
-        community_metrics = {
-            "community_net_exchange_kW": aggregate_net,
-            "community_import_kW": community_import,
-            "community_export_kW": community_export,
-            "capacity_limit_kW": capacity.copy(),
-            "capacity_exceedance_kW": exceedance,
-            "peak_community_import_kW": float(np.max(community_import)),
-            "maximum_capacity_exceedance_kW": float(np.max(exceedance)),
-            "capacity_exceedance_kWh": float(np.sum(exceedance) * dt_hours),
-            "congested_hours": int(np.count_nonzero(exceedance > tolerance)),
-            "capacity_satisfied": not congested,
-            "daily_import_kWh": float(np.sum(community_import) * dt_hours),
-            "daily_export_kWh": float(np.sum(community_export) * dt_hours),
-            "daily_net_import_kWh": float(np.sum(aggregate_net) * dt_hours),
-            "objective_components_DKK": objective_components,
-            "total_objective_DKK": total_objective,
-        }
-        evaluated.append({
+        evaluated_scenario = {
             "id": scenario_id,
             "probability": probability,
             "theta": scenario.get("theta"),
             "member_results": member_results,
             "members": member_metrics,
-            "community": community_metrics,
-        })
+            "community": independent_community,
+            "responses": responses,
+        }
+        if "optimistic" in responses:
+            evaluated_scenario["independent_minus_optimistic_cost_DKK"] = (
+                independent_community["total_objective_DKK"]
+                - responses["optimistic"]["community"]["total_objective_DKK"]
+            )
+        if "pessimistic" in responses:
+            evaluated_scenario["pessimistic_minus_independent_cost_DKK"] = (
+                responses["pessimistic"]["community"]["total_objective_DKK"]
+                - independent_community["total_objective_DKK"]
+            )
+        if "optimistic" in responses and "pessimistic" in responses:
+            tie_breaking_cost_range = (
+                responses["pessimistic"]["community"]["total_objective_DKK"]
+                - responses["optimistic"]["community"]["total_objective_DKK"]
+            )
+            evaluated_scenario["pessimistic_minus_optimistic_cost_DKK"] = (
+                tie_breaking_cost_range
+            )
+            evaluated_scenario["tie_breaking_cost_range_DKK"] = (
+                tie_breaking_cost_range
+            )
+        evaluated.append(evaluated_scenario)
 
-        for name, value in objective_components.items():
-            weighted_components[name] += probability * value
-        expected_exceedance_kWh += probability * community_metrics["capacity_exceedance_kWh"]
-        if congested:
-            cap_violation_probability += probability
+        for method in response_methods:
+            metrics = responses[method]["community"]
+            expected_community_objectives[method] += (
+                probability * metrics["total_objective_DKK"]
+            )
+            if method in total_solver_runtime_seconds:
+                total_solver_runtime_seconds[method] += float(
+                    responses[method]["runtime_seconds"]
+                )
+            for name, value in metrics["objective_components_DKK"].items():
+                weighted_components[method][name] += probability * value
+            expected_exceedance_kWh[method] += (
+                probability * metrics["capacity_exceedance_kWh"]
+            )
+            if not metrics["capacity_satisfied"]:
+                cap_violation_probability[method] += probability
 
     return {
         "prices_DKK_per_kWh": prices.copy(),
         "dt_hours": 1.0,
         "tolerance": tolerance,
         "objective_tolerance_DKK": objective_tolerance,
+        "optimal_face_tolerance_DKK": optimal_face_tolerance_DKK,
+        "response_mode": response_mode,
         "scenario_count": len(evaluated),
-        "expected_objective_components_DKK": weighted_components,
-        "expected_community_objective_DKK": float(sum(weighted_components.values())),
-        "expected_capacity_exceedance_kWh": expected_exceedance_kWh,
-        "probability_of_capacity_exceedance": cap_violation_probability,
+        "expected_objective_components_DKK": weighted_components["independent"],
+        "expected_community_objective_DKK": expected_community_objectives["independent"],
+        "expected_capacity_exceedance_kWh": expected_exceedance_kWh["independent"],
+        "probability_of_capacity_exceedance": cap_violation_probability["independent"],
+        "responses": {
+            method: {
+                "expected_objective_components_DKK": weighted_components[method],
+                "expected_community_objective_DKK": expected_community_objectives[method],
+                "expected_capacity_exceedance_kWh": expected_exceedance_kWh[method],
+                "probability_of_capacity_exceedance": cap_violation_probability[method],
+                "total_solver_runtime_seconds": (
+                    total_solver_runtime_seconds[method]
+                    if method in total_solver_runtime_seconds else None
+                ),
+            }
+            for method in response_methods
+        },
+        "expected_independent_minus_optimistic_cost_DKK": (
+            expected_community_objectives["independent"]
+            - expected_community_objectives["optimistic"]
+            if "optimistic" in response_methods else None
+        ),
+        "expected_pessimistic_minus_independent_cost_DKK": (
+            expected_community_objectives["pessimistic"]
+            - expected_community_objectives["independent"]
+            if "pessimistic" in response_methods else None
+        ),
+        "expected_pessimistic_minus_optimistic_cost_DKK": (
+            expected_community_objectives["pessimistic"]
+            - expected_community_objectives["optimistic"]
+            if {"pessimistic", "optimistic"} <= set(response_methods) else None
+        ),
+        "expected_tie_breaking_cost_range_DKK": (
+            expected_community_objectives["pessimistic"]
+            - expected_community_objectives["optimistic"]
+            if {"pessimistic", "optimistic"} <= set(response_methods) else None
+        ),
         "interpretation_note": (
-            "Fixed-price consumer LPs can have multiple optimal schedules. "
-            "Reported community outcomes use the schedules returned by the "
-            "independent LP solves and may differ from a deterministic DP "
-            "dispatch even when member objectives match."
+            "The independent response uses the schedule selected by each "
+            "separate consumer LP. The optimistic and pessimistic responses "
+            "minimize and maximize community cost, respectively, over the "
+            "consumers' independently optimal response sets."
         ),
         "scenarios": evaluated,
     }

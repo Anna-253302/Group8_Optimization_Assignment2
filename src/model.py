@@ -283,6 +283,7 @@ class ReferenceResult:
     soc_kWh: np.ndarray | None
     charge_kW: np.ndarray | None
     discharge_kW: np.ndarray | None
+    solver_feasibility_tolerance: float | None = None
 
 @dataclass
 class CommunityResult:
@@ -301,6 +302,9 @@ class CommunityResult:
     individual_rationality: bool = False
     price_bound_extension: float = 0.0
     best_bound_DKK: float | None = None
+    solver_feasibility_tolerance: float | None = None
+    solver_integrality_tolerance: float | None = None
+    runtime_seconds: float | None = None
 
 
 # ==========================================================
@@ -599,7 +603,254 @@ def solve_fixed_price_member(
         soc_kWh=soc,
         charge_kW=arr(v["charge"]) if member.has_battery else None,
         discharge_kW=arr(v["discharge"]) if member.has_battery else None,
+        solver_feasibility_tolerance=float(model.Params.FeasibilityTol),
     )
+
+
+def solve_fixed_price_community_response(
+    community: CommunityData,
+    prices: np.ndarray,
+    minimum_objectives_DKK: dict[str, float],
+    *,
+    response_mode: Literal["optimistic", "pessimistic"] = "optimistic",
+    optimal_face_tolerance_DKK: float = 1e-6,
+    terminal_soc: str = "cyclic",
+    verbose: bool = False,
+) -> CommunityResult:
+    """Optimize community cost over the members' fixed-price optimal faces."""
+    if response_mode not in {"optimistic", "pessimistic"}:
+        raise ValueError("response_mode must be 'optimistic' or 'pessimistic'")
+    if not community.members:
+        raise ValueError("Community must contain at least one member")
+    member_ids = [member.consumer_id for member in community.members]
+    if len(member_ids) != len(set(member_ids)):
+        raise ValueError("Community consumer IDs must be unique")
+    if set(minimum_objectives_DKK) != set(member_ids):
+        raise ValueError("Minimum objectives must match all community members")
+    if not np.isfinite(optimal_face_tolerance_DKK) or optimal_face_tolerance_DKK < 0:
+        raise ValueError("Optimal-face tolerance must be finite and nonnegative")
+
+    n = community.members[0].n_hours
+    if any(member.n_hours != n for member in community.members):
+        raise ValueError("All community members must have the same hourly horizon")
+    prices = np.asarray(prices, dtype=float)
+    if prices.shape != (n,) or not np.all(np.isfinite(prices)):
+        raise ValueError(f"Prices must contain exactly {n} finite hourly values")
+    objective_values = {
+        cid: float(value) for cid, value in minimum_objectives_DKK.items()
+    }
+    if not np.all(np.isfinite(list(objective_values.values()))):
+        raise ValueError("Minimum individual objectives must be finite")
+
+    reference = community.members[0]
+    for member in community.members[1:]:
+        if (
+            not np.allclose(member.energy_price, reference.energy_price, rtol=0, atol=1e-12)
+            or not np.isclose(member.import_tariff, reference.import_tariff, rtol=0, atol=1e-12)
+            or not np.isclose(member.export_tariff, reference.export_tariff, rtol=0, atol=1e-12)
+        ):
+            raise ValueError("Community meter requires common prices and tariffs")
+    if not np.all(np.isfinite(reference.energy_price)):
+        raise ValueError("Day-ahead prices must be finite")
+
+    beta = float(community.contract.tariff_discount_ratio)
+    penalty_rate = float(community.contract.penalty_DKK_per_kWh)
+    capacity = np.asarray(community.contract.capacity_limit_kW, dtype=float)
+    if not np.isfinite(beta) or not np.isfinite(penalty_rate):
+        raise ValueError("Community tariff discount and penalty must be finite")
+    if capacity.shape != (n,) or not np.all(np.isfinite(capacity)) or np.any(capacity < 0):
+        raise ValueError("Community capacity limit must be finite, nonnegative, and hourly")
+
+    model = gp.Model("FixedPriceCommunityResponse")
+    model.Params.OutputFlag = int(verbose)
+    model.Params.FeasibilityTol = 1e-8
+    model.Params.IntFeasTol = 1e-8
+    model.Params.OptimalityTol = 1e-8
+    try:
+        blocks = {
+            member.consumer_id: add_consumer_constraints(
+                model, member, terminal_soc=terminal_soc
+            )
+            for member in community.members
+        }
+        if response_mode == "pessimistic":
+            for member in community.members:
+                cid = member.consumer_id
+                block = blocks[cid]
+                if member.reference_load is None:
+                    raise ValueError(f"{cid}: linear reference load required")
+                load_difference = model.addVars(
+                    n,
+                    lb=-GRB.INFINITY,
+                    name=f"{cid}_load_difference",
+                )
+                for t in range(n):
+                    model.addConstr(
+                        load_difference[t]
+                        == block.variables["load"][t]
+                        - float(member.reference_load[t]),
+                        name=f"{cid}_load_difference_definition[{t}]",
+                    )
+                    model.addGenConstrAbs(
+                        block.variables["deviation"][t],
+                        load_difference[t],
+                        name=f"{cid}_exact_load_deviation[{t}]",
+                    )
+        individual_objectives = {}
+        for member in community.members:
+            cid = member.consumer_id
+            block = blocks[cid]
+            for t in range(n):
+                net = block.net_exchange[t]
+                if member.max_import_kW is not None:
+                    model.addConstr(
+                        net <= member.max_import_kW,
+                        name=f"{cid}_physical_import_limit[{t}]",
+                    )
+                if member.max_export_kW is not None:
+                    model.addConstr(
+                        net >= -member.max_export_kW,
+                        name=f"{cid}_physical_export_limit[{t}]",
+                    )
+            individual_objectives[cid] = (
+                gp.quicksum(prices[t] * block.net_exchange[t] for t in range(n))
+                + block.physical_cost
+                + block.disutility_cost
+            )
+            model.addConstr(
+                individual_objectives[cid]
+                <= objective_values[cid] + optimal_face_tolerance_DKK,
+                name=f"{cid}_optimal_face",
+            )
+
+        community_import = model.addVars(n, lb=0, name="community_import")
+        community_export = model.addVars(n, lb=0, name="community_export")
+        exceedance = model.addVars(n, lb=0, name="community_exceedance")
+        exceeded = model.addVars(n, vtype=GRB.BINARY, name="cap_exceeded")
+        aggregate_net = {
+            t: gp.quicksum(blocks[cid].net_exchange[t] for cid in member_ids)
+            for t in range(n)
+        }
+        for t in range(n):
+            model.addConstr(
+                community_import[t] - community_export[t] == aggregate_net[t],
+                name=f"community_meter_balance[{t}]",
+            )
+            model.addSOS(GRB.SOS_TYPE1, [community_import[t], community_export[t]])
+            model.addConstr(
+                exceedance[t] >= community_import[t] - float(capacity[t]),
+                name=f"community_capacity_exceedance[{t}]",
+            )
+            model.addGenConstrIndicator(
+                exceeded[t], 0, exceedance[t] == 0,
+                name=f"zero_exceedance[{t}]",
+            )
+            model.addGenConstrIndicator(
+                exceeded[t], 1,
+                exceedance[t] == community_import[t] - float(capacity[t]),
+                name=f"exact_exceedance[{t}]",
+            )
+
+        procurement = gp.quicksum(
+            (float(reference.energy_price[t]) + (1 - beta) * reference.import_tariff)
+            * community_import[t]
+            - (float(reference.energy_price[t]) - (1 - beta) * reference.export_tariff)
+            * community_export[t]
+            for t in range(n)
+        )
+        local_cost = gp.quicksum(
+            block.physical_cost + block.disutility_cost
+            for block in blocks.values()
+        )
+        congestion_penalty = penalty_rate * gp.quicksum(exceedance[t] for t in range(n))
+        community_objective = procurement + local_cost + congestion_penalty
+        objective_sense = (
+            GRB.MINIMIZE if response_mode == "optimistic" else GRB.MAXIMIZE
+        )
+        model.setObjective(community_objective, objective_sense)
+        model.optimize()
+        _require_fixed_price_response_optimal(model, response_mode)
+
+        member_results = {}
+        for member in community.members:
+            cid = member.consumer_id
+            block = blocks[cid]
+            variables = block.variables
+
+            def hourly(variable):
+                return np.array([variable[t].X for t in range(n)], dtype=float)
+
+            net = np.array([block.net_exchange[t].getValue() for t in range(n)])
+            member_results[cid] = ReferenceResult(
+                consumer_id=cid,
+                objective_DKK=float(individual_objectives[cid].getValue()),
+                load_kW=hourly(variables["load"]),
+                pv_kW=hourly(variables["pv"]),
+                import_kW=np.maximum(net, 0.0),
+                export_kW=np.maximum(-net, 0.0),
+                net_exchange_kW=net,
+                deviation_kW=hourly(variables["deviation"]),
+                soc_kWh=(
+                    np.array([variables["soc"][t].X for t in range(n + 1)])
+                    if member.has_battery else None
+                ),
+                charge_kW=hourly(variables["charge"]) if member.has_battery else None,
+                discharge_kW=hourly(variables["discharge"]) if member.has_battery else None,
+                solver_feasibility_tolerance=float(model.Params.FeasibilityTol),
+            )
+
+        mip_gap = float(model.MIPGap)
+        return CommunityResult(
+            model_type=f"FixedPrice{response_mode.title()}",
+            objective_DKK=float(model.ObjVal),
+            member_results=member_results,
+            community_import_kW=np.array([community_import[t].X for t in range(n)]),
+            community_export_kW=np.array([community_export[t].X for t in range(n)]),
+            community_exceedance_kW=np.array([exceedance[t].X for t in range(n)]),
+            balance_duals=None,
+            internal_prices=prices.copy(),
+            solver_status=int(model.Status),
+            solver_feasibility_tolerance=float(model.Params.FeasibilityTol),
+            solver_integrality_tolerance=float(model.Params.IntFeasTol),
+            mip_gap=mip_gap if np.isfinite(mip_gap) else None,
+            best_bound_DKK=(
+                float(model.ObjBound) if np.isfinite(model.ObjBound) else None
+            ),
+            runtime_seconds=float(model.Runtime),
+        )
+    finally:
+        model.dispose()
+
+
+def _require_fixed_price_response_optimal(model, response_mode: str) -> None:
+    if model.Status == GRB.OPTIMAL:
+        return
+    status_names = {
+        GRB.INFEASIBLE: "INFEASIBLE",
+        GRB.INF_OR_UNBD: "INF_OR_UNBD",
+        GRB.UNBOUNDED: "UNBOUNDED",
+        GRB.TIME_LIMIT: "TIME_LIMIT",
+    }
+    status_name = status_names.get(model.Status, "NOT_OPTIMAL")
+    incumbent_details = "no feasible incumbent"
+    if model.SolCount > 0:
+        bound = float(model.ObjBound)
+        bound_text = f"{bound:.17g} DKK" if np.isfinite(bound) else "unavailable"
+        mip_gap = float(model.MIPGap)
+        mip_gap_text = f"{mip_gap:.17g}" if np.isfinite(mip_gap) else "unavailable"
+        incumbent_details = (
+            "feasible incumbent is not proven optimal; "
+            f"incumbent objective={float(model.ObjVal):.17g} DKK; "
+            f"best bound={bound_text}; "
+            f"MIP gap={mip_gap_text}"
+        )
+    raise RuntimeError(
+        f"Fixed-price {response_mode} community response did not reach "
+        f"proven optimality ({status_name}, Gurobi status {model.Status}); "
+        f"runtime={float(model.Runtime):.17g} seconds; {incumbent_details}; "
+        "the individual optimal-face tolerance was not relaxed"
+    )
+
 
 def solve_reference(community: CommunityData, *, terminal_soc: str = 'cyclic',
                     verbose: bool = False) -> dict[str, ReferenceResult]:

@@ -879,8 +879,18 @@ def prepare_q3_scenarios(community, n=5, seed=1):
     return prepared
 
 
-def run_q3_fixed_price_evaluation(community, output_dir, *, n=5, seed=1):
-    """Evaluate prepared preference draws at the saved Q2 Cap Only prices."""
+def run_q3_fixed_price_evaluation(
+    community,
+    output_dir,
+    *,
+    n=5,
+    seed=1,
+    response_mode="independent",
+    optimal_face_tolerance_DKK=1e-6,
+):
+    """Evaluate saved Q2 prices on nominal and uncertain preference draws."""
+    from src.analysis import calculate_q3_reference_costs
+
     dp_path = Path(output_dir) / "DP" / "cap_only.json"
     with dp_path.open(encoding="utf-8") as f:
         dp_results = json.load(f)
@@ -890,192 +900,396 @@ def run_q3_fixed_price_evaluation(community, output_dir, *, n=5, seed=1):
         [row["dp_internal_price_DKK_per_kWh"] for row in hourly],
         dtype=float,
     )
-    # Evaluate independent consumer responses without uncertainty
-    baseline_scenarios = prepare_q3_scenarios(
-        community,
-        n=1,
-        seed=seed,
-    )
-
+    baseline_scenarios = prepare_q3_scenarios(community, n=1, seed=seed)
     baseline_evaluation = evaluate_fixed_prices_under_uncertainty(
         community,
         prices,
         baseline_scenarios,
+        response_mode=response_mode,
+        optimal_face_tolerance_DKK=optimal_face_tolerance_DKK,
+        evaluation_context="Deterministic_DP nominal",
     )
-
-    independent_baseline_objective = baseline_evaluation[
-        "expected_community_objective_DKK"
-    ]
     scenarios = prepare_q3_scenarios(community, n=n, seed=seed)
-    evaluation = evaluate_fixed_prices_under_uncertainty(
-        community,
-        prices,
-        scenarios,
+    evaluation = (
+        baseline_evaluation
+        if n == 1
+        else evaluate_fixed_prices_under_uncertainty(
+            community,
+            prices,
+            scenarios,
+            response_mode=response_mode,
+            optimal_face_tolerance_DKK=optimal_face_tolerance_DKK,
+            evaluation_context=f"Deterministic_DP uncertain_N{n}_seed{seed}",
+        )
+    )
+    baseline_reference = calculate_q3_reference_costs(community, baseline_scenarios)
+    scenario_reference = (
+        baseline_reference
+        if n == 1
+        else calculate_q3_reference_costs(community, scenarios)
     )
 
-    # Deterministic optimistic DP objective
     deterministic_dp_objective = float(
         dp_results["summary"]["objectives_DKK"]["DP"]
     )
+    methods = []
+    if response_mode in {"independent", "both", "all"}:
+        methods.append("independent")
+    if response_mode in {"optimistic", "both", "all"}:
+        methods.append("optimistic")
+    if response_mode in {"pessimistic", "all"}:
+        methods.append("pessimistic")
+    experiment_name = f"uncertain_N{n}_seed{seed}"
 
-    # Difference between optimistic and independent consumer responses
-    implementation_difference = (
-        independent_baseline_objective
-        - deterministic_dp_objective
-    )
-
-    # Additional difference caused by uncertain preferences
-    uncertainty_difference = (
-        evaluation["expected_community_objective_DKK"]
-        - independent_baseline_objective
-    )
-    payload = {
-        "community": community.community,
-        "day": community.day,
-        "price_source": "deterministic DP Cap Only",
-        "deterministic_dp_objective_DKK": deterministic_dp_objective,
-
-        "independent_baseline_objective_DKK": (
-            independent_baseline_objective
-        ),
-
-        "implementation_difference_DKK": (
-            implementation_difference
-        ),
-
-        "uncertainty_difference_DKK": (
-            uncertainty_difference
-        ),
-        "expected_objective_change_vs_deterministic_dp_DKK": (
-            evaluation["expected_community_objective_DKK"]
-            - float(dp_results["summary"]["objectives_DKK"]["DP"])
-        ),
-        "scenario_count": n,
-        "seed": seed,
-        "uncertain_quantity": "profile",
-        "evaluation_scenario_count": len(evaluation["scenarios"]),
-        "evaluation_scenario_seed": seed,
-        "evaluation_scenario_ids": [
-            int(scenario["id"]) for scenario in evaluation["scenarios"]
-        ],
-        "evaluation_scenario_probabilities": {
-            str(scenario["id"]): float(scenario["probability"])
-            for scenario in evaluation["scenarios"]
-        },
-        "evaluation_scenario_settings": {
-            "uncertain_quantities": ["profile"],
-            "mode": "aligned",
-        },
-        "scenario_costs_DKK": {
-            str(scenario["id"]): float(
-                scenario["community"]["total_objective_DKK"]
-            )
-            for scenario in evaluation["scenarios"]
-        },
-        "expected_objective_components_DKK": evaluation[
-            "expected_objective_components_DKK"
-        ],
-        "expected_community_objective_DKK": evaluation[
+    def build_payload(evaluated, baseline, method, scenario_count, references, source_scenarios):
+        baseline_cost = baseline["responses"][method][
             "expected_community_objective_DKK"
-        ],
-        "expected_capacity_exceedance_kWh": evaluation[
-            "expected_capacity_exceedance_kWh"
-        ],
-        "probability_of_capacity_exceedance": evaluation[
-            "probability_of_capacity_exceedance"
-        ],
-        "tolerance": evaluation["tolerance"],
-        "objective_tolerance_DKK": evaluation["objective_tolerance_DKK"],
-        "dt_hours": evaluation["dt_hours"],
-        "interpretation_note": evaluation["interpretation_note"],
-        "scenarios": [],
-    }
-    for scenario in evaluation["scenarios"]:
-        member_schedules = {}
-        for cid, result in scenario["member_results"].items():
-            member_schedules[cid] = {
-                "load_kW": result.load_kW.tolist(),
-                "pv_kW": result.pv_kW.tolist(),
-                "net_exchange_kW": result.net_exchange_kW.tolist(),
-                "deviation_kW": result.deviation_kW.tolist(),
-                "soc_kWh": None if result.soc_kWh is None else result.soc_kWh.tolist(),
-                "charge_kW": None if result.charge_kW is None else result.charge_kW.tolist(),
-                "discharge_kW": (
-                    None if result.discharge_kW is None
-                    else result.discharge_kW.tolist()
-                ),
-                "objective_DKK": float(result.objective_DKK),
-            }
-        community_metrics = {
-            key: value.tolist() if isinstance(value, np.ndarray) else value
-            for key, value in scenario["community"].items()
+        ]
+        summary = evaluated["responses"][method]
+        source_members = {
+            item["id"]: {member.consumer_id: member for member in item["members"]}
+            for item in source_scenarios
         }
-        payload["scenarios"].append({
-            "id": scenario["id"],
-            "probability": scenario["probability"],
-            "theta": scenario["theta"],
-            "members": scenario["members"],
-            "member_schedules": member_schedules,
-            "community": community_metrics,
-        })
+        selected_scenarios = []
+        for scenario in evaluated["scenarios"]:
+            response = scenario["responses"][method]
+            member_metrics = {}
+            member_schedules = {}
+            for cid, result in response["member_results"].items():
+                member = source_members[scenario["id"]][cid]
+                metric = dict(response["members"][cid])
+                reference_cost = references[scenario["id"]][cid]
+                gain = reference_cost - metric["total_member_objective_DKK"]
+                metric.update({
+                    "reference_cost_DKK": reference_cost,
+                    "gain_vs_R_DKK": gain,
+                    "individual_rationality": gain >= -1e-5,
+                })
+                member_metrics[cid] = metric
+                member_schedules[cid] = {
+                    "load_kW": result.load_kW.tolist(),
+                    "pv_kW": result.pv_kW.tolist(),
+                    "net_exchange_kW": result.net_exchange_kW.tolist(),
+                    "deviation_kW": result.deviation_kW.tolist(),
+                    "soc_kWh": None if result.soc_kWh is None else result.soc_kWh.tolist(),
+                    "charge_kW": None if result.charge_kW is None else result.charge_kW.tolist(),
+                    "discharge_kW": (
+                        None if result.discharge_kW is None
+                        else result.discharge_kW.tolist()
+                    ),
+                    "objective_DKK": float(result.objective_DKK),
+                }
+            community_metrics = {
+                key: value.tolist() if isinstance(value, np.ndarray) else value
+                for key, value in response["community"].items()
+            }
+            selected_scenarios.append({
+                "id": scenario["id"],
+                "probability": scenario["probability"],
+                "theta": scenario["theta"],
+                "members": member_metrics,
+                "member_schedules": member_schedules,
+                "community": community_metrics,
+                "manager_accounting": response["manager_accounting"],
+                "solver_objective_DKK": response.get("solver_objective_DKK"),
+                "solver_status": response.get("solver_status"),
+                "runtime_seconds": response.get("runtime_seconds"),
+                "best_objective_bound_DKK": response.get(
+                    "best_objective_bound_DKK"
+                ),
+                "mip_gap": response.get("mip_gap"),
+                "optimal_face_tolerance_DKK": response.get(
+                    "optimal_face_tolerance_DKK"
+                ),
+                "optimality_proven": response.get("optimality_proven"),
+                "independent_minus_optimistic_cost_DKK":
+                    scenario.get("independent_minus_optimistic_cost_DKK"),
+                "pessimistic_minus_independent_cost_DKK":
+                    scenario.get("pessimistic_minus_independent_cost_DKK"),
+                "pessimistic_minus_optimistic_cost_DKK":
+                    scenario.get("pessimistic_minus_optimistic_cost_DKK"),
+                "tie_breaking_cost_range_DKK":
+                    scenario.get("tie_breaking_cost_range_DKK"),
+            })
+        expected_cost = summary["expected_community_objective_DKK"]
+        return {
+            "community": community.community,
+            "day": community.day,
+            "price_source": "deterministic DP Cap Only",
+            "response_method": method,
+            "response_mode": response_mode,
+            "optimal_face_tolerance_DKK": evaluated["optimal_face_tolerance_DKK"],
+            "deterministic_dp_objective_DKK": deterministic_dp_objective,
+            "nominal_community_objective_DKK": baseline_cost,
+            "nominal_independent_community_objective_DKK":
+                baseline["responses"]["independent"]["expected_community_objective_DKK"],
+            "nominal_optimistic_community_objective_DKK":
+                baseline["responses"].get("optimistic", {}).get(
+                    "expected_community_objective_DKK"
+                ),
+            "nominal_pessimistic_community_objective_DKK":
+                baseline["responses"].get("pessimistic", {}).get(
+                    "expected_community_objective_DKK"
+                ),
+            "implementation_difference_DKK": baseline_cost - deterministic_dp_objective,
+            "uncertainty_difference_DKK": expected_cost - baseline_cost,
+            "expected_objective_change_vs_deterministic_dp_DKK":
+                expected_cost - deterministic_dp_objective,
+            "scenario_count": scenario_count,
+            "seed": seed,
+            "uncertain_quantity": "profile",
+            "evaluation_scenario_count": len(evaluated["scenarios"]),
+            "evaluation_scenario_seed": seed,
+            "evaluation_scenario_ids": [
+                int(item["id"]) for item in evaluated["scenarios"]
+            ],
+            "evaluation_scenario_probabilities": {
+                str(item["id"]): float(item["probability"])
+                for item in evaluated["scenarios"]
+            },
+            "evaluation_scenario_settings": {
+                "uncertain_quantities": ["profile"],
+                "mode": "aligned",
+            },
+            "scenario_costs_DKK": {
+                str(item["id"]): float(
+                    item["responses"][method]["community"]["total_objective_DKK"]
+                )
+                for item in evaluated["scenarios"]
+            },
+            "expected_objective_components_DKK":
+                summary["expected_objective_components_DKK"],
+            "expected_community_objective_DKK": expected_cost,
+            "expected_capacity_exceedance_kWh":
+                summary["expected_capacity_exceedance_kWh"],
+            "probability_of_capacity_exceedance":
+                summary["probability_of_capacity_exceedance"],
+            "expected_independent_minus_optimistic_cost_DKK":
+                evaluated["expected_independent_minus_optimistic_cost_DKK"],
+            "expected_pessimistic_minus_independent_cost_DKK":
+                evaluated["expected_pessimistic_minus_independent_cost_DKK"],
+            "expected_pessimistic_minus_optimistic_cost_DKK":
+                evaluated["expected_pessimistic_minus_optimistic_cost_DKK"],
+            "expected_tie_breaking_cost_range_DKK":
+                evaluated["expected_tie_breaking_cost_range_DKK"],
+            "tolerance": evaluated["tolerance"],
+            "objective_tolerance_DKK": evaluated["objective_tolerance_DKK"],
+            "dt_hours": evaluated["dt_hours"],
+            "interpretation_note": evaluated["interpretation_note"],
+            "scenarios": selected_scenarios,
+        }
 
-   # Create a separate directory for each Q3 experiment
-    if n == 1:
-        experiment_name = "baseline"
-    else:
-        experiment_name = f"uncertain_N{n}_seed{seed}"
+    def write_tables(folder, evaluated, method, source_scenarios, references, scenario_count):
+        source_members = {
+            item["id"]: {member.consumer_id: member for member in item["members"]}
+            for item in source_scenarios
+        }
+        scenario_rows, hourly_rows, member_rows, member_hourly = [], [], [], []
+        expected_surplus = 0.0
+        for scenario in evaluated["scenarios"]:
+            response = scenario["responses"][method]
+            sid = scenario["id"]
+            probability = scenario["probability"]
+            community_metrics = response["community"]
+            base = {
+                "response_mode": method,
+                "scenario_id": sid,
+                "probability": probability,
+            }
+            account = response["manager_accounting"]
+            expected_surplus += probability * account["manager_surplus_DKK"]
+            scenario_rows.append({
+                **base,
+                "total_community_objective_DKK":
+                    community_metrics["total_objective_DKK"],
+                **community_metrics["objective_components_DKK"],
+                "daily_import_kWh": community_metrics["daily_import_kWh"],
+                "daily_export_kWh": community_metrics["daily_export_kWh"],
+                "peak_community_import_kW":
+                    community_metrics["peak_community_import_kW"],
+                "capacity_exceedance_kWh":
+                    community_metrics["capacity_exceedance_kWh"],
+                "maximum_capacity_exceedance_kW":
+                    community_metrics["maximum_capacity_exceedance_kW"],
+                "congested_hours": community_metrics["congested_hours"],
+                "capacity_violated": not community_metrics["capacity_satisfied"],
+                "solver_objective_DKK": response.get("solver_objective_DKK"),
+                "solver_status": response.get("solver_status"),
+                "runtime_seconds": response.get("runtime_seconds"),
+                "best_objective_bound_DKK": response.get(
+                    "best_objective_bound_DKK"
+                ),
+                "mip_gap": response.get("mip_gap"),
+                "optimal_face_tolerance_DKK": response.get(
+                    "optimal_face_tolerance_DKK"
+                ),
+                "optimality_proven": response.get("optimality_proven"),
+                "independent_minus_optimistic_cost_DKK":
+                    scenario.get("independent_minus_optimistic_cost_DKK"),
+                "pessimistic_minus_independent_cost_DKK":
+                    scenario.get("pessimistic_minus_independent_cost_DKK"),
+                "pessimistic_minus_optimistic_cost_DKK":
+                    scenario.get("pessimistic_minus_optimistic_cost_DKK"),
+                "tie_breaking_cost_range_DKK":
+                    scenario.get("tie_breaking_cost_range_DKK"),
+                **account,
+            })
+            for t in range(community.members[0].n_hours):
+                hourly_rows.append({
+                    **base,
+                    "hour": t + 1,
+                    "internal_price_DKK_per_kWh": float(prices[t]),
+                    "day_ahead_price_DKK_per_kWh": float(community.energy_price[t]),
+                    "community_import_kW": community_metrics["community_import_kW"][t],
+                    "community_export_kW": community_metrics["community_export_kW"][t],
+                    "community_net_exchange_kW":
+                        community_metrics["community_net_exchange_kW"][t],
+                    "capacity_limit_kW": community_metrics["capacity_limit_kW"][t],
+                    "capacity_exceedance_kW":
+                        community_metrics["capacity_exceedance_kW"][t],
+                    "capacity_violated": bool(
+                        community_metrics["capacity_exceedance_kW"][t]
+                        > evaluated["tolerance"]
+                    ),
+                })
+            for cid, metrics in response["members"].items():
+                member = source_members[sid][cid]
+                schedule = response["member_results"][cid]
+                reference_cost = references[sid][cid]
+                gain = reference_cost - metrics["total_member_objective_DKK"]
+                attributes = {
+                    "consumer_id": cid,
+                    "archetype": member.archetype,
+                    "has_pv": member.has_pv,
+                    "has_battery": member.has_battery,
+                }
+                member_rows.append({
+                    **base,
+                    **attributes,
+                    **metrics,
+                    "reference_cost_DKK": reference_cost,
+                    "gain_vs_R_DKK": gain,
+                    "individual_rationality": gain >= -1e-5,
+                })
+                for t in range(member.n_hours):
+                    member_hourly.append({
+                        **base,
+                        **attributes,
+                        "hour": t + 1,
+                        "reference_load_kW": member.reference_load[t],
+                        "actual_load_kW": schedule.load_kW[t],
+                        "pv_generation_kW": schedule.pv_kW[t],
+                        "battery_charge_kW":
+                            schedule.charge_kW[t] if member.has_battery else 0,
+                        "battery_discharge_kW":
+                            schedule.discharge_kW[t] if member.has_battery else 0,
+                        "battery_soc_kWh":
+                            schedule.soc_kWh[t] if member.has_battery else "",
+                        "net_exchange_kW": schedule.net_exchange_kW[t],
+                        "absolute_load_deviation_kW": schedule.deviation_kW[t],
+                    })
+        tables = [
+            scenario_rows,
+            hourly_rows,
+            member_rows,
+            member_hourly,
+        ]
+        if any(not rows for rows in tables):
+            raise ValueError(f"{folder}: refusing to export an empty Q3 table")
+        for filename, rows in zip(
+            ("scenario_metrics.csv", "hourly_metrics.csv", "member_metrics.csv",
+             "member_hourly_metrics.csv"),
+            tables,
+        ):
+            _q3_write_table(folder / filename, rows)
+        summary = evaluated["responses"][method]
+        _q3_write_table(folder / "summary_metrics.csv", [{
+            "response_mode": method,
+            "scenario_count": scenario_count,
+            "seed": seed,
+            "expected_community_objective_DKK":
+                summary["expected_community_objective_DKK"],
+            "expected_capacity_exceedance_kWh":
+                summary["expected_capacity_exceedance_kWh"],
+            "probability_of_capacity_exceedance":
+                summary["probability_of_capacity_exceedance"],
+            "expected_manager_surplus_DKK": expected_surplus,
+            "expected_independent_minus_optimistic_cost_DKK":
+                evaluated["expected_independent_minus_optimistic_cost_DKK"],
+            "expected_pessimistic_minus_independent_cost_DKK":
+                evaluated["expected_pessimistic_minus_independent_cost_DKK"],
+            "expected_pessimistic_minus_optimistic_cost_DKK":
+                evaluated["expected_pessimistic_minus_optimistic_cost_DKK"],
+            "expected_tie_breaking_cost_range_DKK":
+                evaluated["expected_tie_breaking_cost_range_DKK"],
+            "total_solver_runtime_seconds":
+                summary.get("total_solver_runtime_seconds"),
+        }])
+        (folder / "evaluation_metadata.json").write_text(json.dumps({
+            "community": community.community,
+            "day": community.day,
+            "price_source": "deterministic DP Cap Only",
+            "response_method": method,
+            "response_mode": response_mode,
+            "scenario_count": scenario_count,
+            "seed": seed,
+            "scenario_ids": [item["id"] for item in evaluated["scenarios"]],
+            "scenario_probabilities": {
+                str(item["id"]): item["probability"]
+                for item in evaluated["scenarios"]
+            },
+            "optimal_face_tolerance_DKK":
+                evaluated["optimal_face_tolerance_DKK"],
+            "constraint_tolerance": evaluated["tolerance"],
+            "objective_reconstruction_tolerance_DKK":
+                evaluated["objective_tolerance_DKK"],
+            "expected_independent_minus_optimistic_cost_DKK":
+                evaluated["expected_independent_minus_optimistic_cost_DKK"],
+            "expected_pessimistic_minus_independent_cost_DKK":
+                evaluated["expected_pessimistic_minus_independent_cost_DKK"],
+            "expected_pessimistic_minus_optimistic_cost_DKK":
+                evaluated["expected_pessimistic_minus_optimistic_cost_DKK"],
+            "expected_tie_breaking_cost_range_DKK":
+                evaluated["expected_tie_breaking_cost_range_DKK"],
+        }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
-    result_path = (
-        Path(output_dir)
-        / "Q3"
-        / "fixed_price"
-        / experiment_name
-        / "results.json"
-    )
+    root = Path(output_dir) / "Q3" / "fixed_price"
+    output_sets = [
+        ("nominal", baseline_evaluation, baseline_evaluation, 1,
+         baseline_reference, baseline_scenarios),
+        (experiment_name, evaluation, baseline_evaluation, n,
+         scenario_reference, scenarios),
+    ]
+    for experiment, evaluated, baseline, scenario_count, references, source_scenarios in output_sets:
+        for method in methods:
+            payload = build_payload(
+                evaluated, baseline, method, scenario_count, references, source_scenarios
+            )
+            result_path = root / experiment / method / "results.json"
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            result_path.write_text(
+                json.dumps(payload, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            write_tables(
+                result_path.parent,
+                evaluated,
+                method,
+                source_scenarios,
+                references,
+                scenario_count,
+            )
+            print(
+                f"Saved {experiment} {method} evaluation: "
+                f"{payload['expected_community_objective_DKK']:.6f} DKK "
+                f"to {result_path}"
+            )
 
-    result_path.parent.mkdir(parents=True, exist_ok=True)
-
-    result_path.write_text(
-        json.dumps(payload, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
     print("\n=== QUESTION 3: FIXED-PRICE EVALUATION ===")
     print(
         "Deterministic DP objective: "
         f"{payload['deterministic_dp_objective_DKK']:.6f} DKK"
     )
-    print(
-    "Independent deterministic baseline: "
-    f"{independent_baseline_objective:.6f} DKK"
-    )
-
-    print(
-        "Implementation difference: "
-        f"{implementation_difference:+.6f} DKK"
-    )
-
-    print(
-        "Uncertainty difference: "
-        f"{uncertainty_difference:+.6f} DKK"
-    )
-    print(f"Expected community objective: {payload['expected_community_objective_DKK']:.6f} DKK")
-    print(
-        "Expected change vs deterministic DP: "
-        f"{payload['expected_objective_change_vs_deterministic_dp_DKK']:+.6f} DKK"
-    )
-    print(f"Expected capacity exceedance: {payload['expected_capacity_exceedance_kWh']:.6f} kWh")
-    print(f"Probability of capacity exceedance: {payload['probability_of_capacity_exceedance']:.3%}")
-    for scenario in evaluation["scenarios"]:
-        metrics = scenario["community"]
-        print(
-            f"Scenario {scenario['id']}: p={scenario['probability']:.3f}, "
-            f"objective={metrics['total_objective_DKK']:.6f} DKK, "
-            f"import={metrics['daily_import_kWh']:.3f} kWh, "
-            f"peak={metrics['peak_community_import_kW']:.3f} kW, "
-            f"exceedance={metrics['capacity_exceedance_kWh']:.3f} kWh"
-        )
-    print(payload["interpretation_note"])
-    print(f"Results saved to: {result_path}")
     return evaluation
 
 def main() -> None:
@@ -1089,6 +1303,18 @@ def main() -> None:
     ap.add_argument("--q3-scenarios", action="store_true", help="Generate and validate Question 3 preference scenarios")
     ap.add_argument("--q3-evaluate", action="store_true",
                     help="Evaluate fixed Q2 DP prices under Question 3 preference scenarios")
+    ap.add_argument(
+        "--q3-response-mode",
+        choices=["independent", "optimistic", "pessimistic", "both", "all"],
+        default="independent",
+        help="Follower response method for fixed-price Q3 evaluations",
+    )
+    ap.add_argument(
+        "--q3-optimal-face-tolerance",
+        type=float,
+        default=1e-6,
+        help="Allowed individual response objective gap [DKK] for Q3 evaluations",
+    )
     ap.add_argument("--q3-scenario-count", type=int, default=5,
                     help="Number of equiprobable Question 3 scenarios (default: 5)")
     ap.add_argument("--q3-optimize", action="store_true",help="Optimize stochastic dynamic prices")
@@ -1144,6 +1370,12 @@ def main() -> None:
     q3_saved = ap.add_mutually_exclusive_group()
     q3_saved.add_argument('--q3-postprocess', action='store_true', help='Evaluate saved Q3 prices on common OOS scenarios')
     q3_saved.add_argument('--q3-plots', action='store_true', help='Plot saved Q3 results without solving')
+    ap.add_argument(
+        '--q3-plot-scope',
+        choices=('postprocessing', 'fixed-price-responses', 'all'),
+        default='postprocessing',
+        help='Saved Q3 plots to generate (default: postprocessing)',
+    )
     ap.add_argument('--q3-runs', nargs='+', help='Stems of stochastic result files to include')
     args = ap.parse_args()
     if args.report_plots and (args.sensitivity or args.ir_slack_check or args.feasibility_check
@@ -1154,8 +1386,27 @@ def main() -> None:
         ap.error('--report-plots reads saved results; do not combine it with solve/diagnostic options')
     if args.q3_scenario_count < 1:
         ap.error("--q3-scenario-count must be a positive integer")
+    if args.q3_plot_scope != 'postprocessing' and not args.q3_plots:
+        ap.error('--q3-plot-scope requires --q3-plots')
+    if args.q3_plot_scope == 'fixed-price-responses' and args.q3_runs:
+        ap.error('--q3-runs cannot be combined with --q3-plot-scope fixed-price-responses')
     if args.q3_scenarios and args.q3_evaluate:
         ap.error("--q3-scenarios and --q3-evaluate are mutually exclusive")
+    if args.q3_response_mode != "independent" and not (
+        args.q3_evaluate or args.q3_postprocess
+    ):
+        ap.error("--q3-response-mode requires --q3-evaluate or --q3-postprocess")
+    if (
+        not np.isfinite(args.q3_optimal_face_tolerance)
+        or args.q3_optimal_face_tolerance < 0
+    ):
+        ap.error("--q3-optimal-face-tolerance must be finite and nonnegative")
+    if args.q3_optimal_face_tolerance != 1e-6 and not (
+        args.q3_evaluate or args.q3_postprocess
+    ):
+        ap.error(
+            "--q3-optimal-face-tolerance requires --q3-evaluate or --q3-postprocess"
+        )
     if args.q3_chance_epsilon is not None:
         if (
             not np.isfinite(args.q3_chance_epsilon)
@@ -1197,10 +1448,22 @@ def main() -> None:
     community = load_community(args.community, day=args.day)
     output_dir = RESULTS_DIR / args.community / args.day
     if args.q3_postprocess:
-        run_q3_postprocessing(community, output_dir, runs=args.q3_runs)
+        run_q3_postprocessing(
+            community,
+            output_dir,
+            runs=args.q3_runs,
+            response_mode=args.q3_response_mode,
+            optimal_face_tolerance_DKK=args.q3_optimal_face_tolerance,
+        )
         return
     if args.q3_plots:
-        run_q3_saved_plots(output_dir, runs=args.q3_runs)
+        run_q3_saved_plots(
+            output_dir,
+            runs=args.q3_runs,
+            plot_scope=args.q3_plot_scope,
+            scenario_count=args.q3_scenario_count,
+            seed=args.q3_seed,
+        )
         return
     print(community.summary(), "\n")
     if args.report_plots:
@@ -1249,6 +1512,8 @@ def main() -> None:
             output_dir,
             n=args.q3_scenario_count,
             seed=args.q3_seed,
+            response_mode=args.q3_response_mode,
+            optimal_face_tolerance_DKK=args.q3_optimal_face_tolerance,
         )
         return
     if args.validate_fixed_prices:
@@ -2051,14 +2316,26 @@ def _q3_write_table(path, rows):
         writer.writerows(rows)
 
 
-def run_q3_postprocessing(community, output_dir, *, runs=None):
-    """Evaluate saved price vectors using independent Model R and follower LPs."""
-    from src.analysis import calculate_q3_manager_surplus, calculate_q3_reference_costs
+def run_q3_postprocessing(
+    community,
+    output_dir,
+    *,
+    runs=None,
+    response_mode="independent",
+    optimal_face_tolerance_DKK=1e-6,
+):
+    """Evaluate saved prices on common OOS scenarios and response methods."""
+    from src.analysis import calculate_q3_reference_costs
 
     directory = Path(output_dir) / 'Q3' / 'postprocessing'
     scenarios = prepare_q3_scenarios(community, n=100, seed=999)
     identity = _q3_warm_start_identity(community, scenarios, 100, 999)
-    metadata_path = directory / 'evaluation_metadata.json'
+    legacy_metadata = directory / 'evaluation_metadata.json'
+    if legacy_metadata.exists():
+        old = json.loads(legacy_metadata.read_text(encoding='utf-8'))
+        if old.get('scenario_identity') != identity:
+            raise ValueError('Existing postprocessing uses different scenarios or community data')
+    metadata_path = directory / f'evaluation_metadata_{response_mode}.json'
     if metadata_path.exists():
         old = json.loads(metadata_path.read_text(encoding='utf-8'))
         if old.get('scenario_identity') != identity:
@@ -2088,85 +2365,247 @@ def run_q3_postprocessing(community, output_dir, *, runs=None):
     reference = calculate_q3_reference_costs(community, scenarios)
     source_members = {s['id']: {m.consumer_id: m for m in s['members']} for s in scenarios}
     summary = []
+    methods = []
+    if response_mode in {"independent", "both", "all"}:
+        methods.append("independent")
+    if response_mode in {"optimistic", "both", "all"}:
+        methods.append("optimistic")
+    if response_mode in {"pessimistic", "all"}:
+        methods.append("pessimistic")
+    price_sources = {}
     for name, vector, source, saved in strategies:
-        evaluation = evaluate_fixed_prices_under_uncertainty(community, np.asarray(vector), scenarios)
-        scenario_rows, hourly_rows, member_rows, member_hourly = [], [], [], []
-        for scenario in evaluation['scenarios']:
-            sid = scenario['id']; prob = scenario['probability']; c = scenario['community']
-            base = {'strategy': name, 'scenario_id': sid, 'probability': prob}
-            account = calculate_q3_manager_surplus(scenario)
-            scenario_rows.append({**base, 'total_community_objective_DKK': c['total_objective_DKK'],
-                **c['objective_components_DKK'], 'daily_import_kWh': c['daily_import_kWh'],
-                'daily_export_kWh': c['daily_export_kWh'], 'peak_community_import_kW': c['peak_community_import_kW'],
-                'capacity_exceedance_kWh': c['capacity_exceedance_kWh'],
-                'maximum_capacity_exceedance_kW': c['maximum_capacity_exceedance_kW'],
-                'congested_hours': c['congested_hours'], 'capacity_violated': not c['capacity_satisfied'], **account})
-            for t in range(n):
-                hourly_rows.append({**base, 'hour': t + 1, 'internal_price_DKK_per_kWh': float(vector[t]),
-                    'day_ahead_price_DKK_per_kWh': float(community.energy_price[t]),
-                    'community_import_kW': c['community_import_kW'][t], 'community_export_kW': c['community_export_kW'][t],
-                    'community_net_exchange_kW': c['community_net_exchange_kW'][t], 'capacity_limit_kW': c['capacity_limit_kW'][t],
-                    'capacity_exceedance_kW': c['capacity_exceedance_kW'][t],
-                    'capacity_violated': bool(c['capacity_exceedance_kW'][t] > evaluation['tolerance'])})
-            for cid, metrics in scenario['members'].items():
-                member = source_members[sid][cid]; response = scenario['member_results'][cid]
-                gain = reference[sid][cid] - metrics['total_member_objective_DKK']
-                attributes = {'consumer_id': cid, 'archetype': member.archetype,
-                              'has_pv': member.has_pv, 'has_battery': member.has_battery}
-                member_rows.append({**base, **attributes, **metrics, 'reference_cost_DKK': reference[sid][cid],
-                                    'gain_vs_R_DKK': gain, 'individual_rationality': gain >= -1e-5})
+        price_sources[name] = str(source)
+        evaluation = evaluate_fixed_prices_under_uncertainty(
+            community,
+            np.asarray(vector),
+            scenarios,
+            response_mode=response_mode,
+            optimal_face_tolerance_DKK=optimal_face_tolerance_DKK,
+            evaluation_context=name,
+        )
+        for method in methods:
+            scenario_rows, hourly_rows, member_rows, member_hourly = [], [], [], []
+            for scenario in evaluation['scenarios']:
+                response_data = scenario['responses'][method]
+                sid = scenario['id']
+                prob = scenario['probability']
+                c = response_data['community']
+                base = {
+                    'strategy': name,
+                    'response_mode': method,
+                    'scenario_id': sid,
+                    'probability': prob,
+                }
+                account = response_data['manager_accounting']
+                scenario_rows.append({
+                    **base,
+                    'total_community_objective_DKK': c['total_objective_DKK'],
+                    **c['objective_components_DKK'],
+                    'daily_import_kWh': c['daily_import_kWh'],
+                    'daily_export_kWh': c['daily_export_kWh'],
+                    'peak_community_import_kW': c['peak_community_import_kW'],
+                    'capacity_exceedance_kWh': c['capacity_exceedance_kWh'],
+                    'maximum_capacity_exceedance_kW': c['maximum_capacity_exceedance_kW'],
+                    'congested_hours': c['congested_hours'],
+                    'capacity_violated': not c['capacity_satisfied'],
+                    'solver_objective_DKK': response_data.get('solver_objective_DKK'),
+                    'solver_status': response_data.get('solver_status'),
+                    'runtime_seconds': response_data.get('runtime_seconds'),
+                    'best_objective_bound_DKK':
+                        response_data.get('best_objective_bound_DKK'),
+                    'mip_gap': response_data.get('mip_gap'),
+                    'optimal_face_tolerance_DKK':
+                        response_data.get('optimal_face_tolerance_DKK'),
+                    'optimality_proven': response_data.get('optimality_proven'),
+                    'independent_minus_optimistic_cost_DKK':
+                        scenario.get('independent_minus_optimistic_cost_DKK'),
+                    'pessimistic_minus_independent_cost_DKK':
+                        scenario.get('pessimistic_minus_independent_cost_DKK'),
+                    'pessimistic_minus_optimistic_cost_DKK':
+                        scenario.get('pessimistic_minus_optimistic_cost_DKK'),
+                    'tie_breaking_cost_range_DKK':
+                        scenario.get('tie_breaking_cost_range_DKK'),
+                    **account,
+                })
                 for t in range(n):
-                    member_hourly.append({**base, **attributes, 'hour': t + 1,
-                        'reference_load_kW': member.reference_load[t], 'actual_load_kW': response.load_kW[t],
-                        'pv_generation_kW': response.pv_kW[t],
-                        'battery_charge_kW': response.charge_kW[t] if member.has_battery else 0,
-                        'battery_discharge_kW': response.discharge_kW[t] if member.has_battery else 0,
-                        'battery_soc_kWh': response.soc_kWh[t] if member.has_battery else '',
-                        'net_exchange_kW': response.net_exchange_kW[t], 'absolute_load_deviation_kW': response.deviation_kW[t]})
-        expected = [len(scenarios), len(scenarios)*n, len(scenarios)*len(community.members), len(scenarios)*len(community.members)*n]
-        tables = [scenario_rows, hourly_rows, member_rows, member_hourly]
-        if [len(table) for table in tables] != expected:
-            raise ValueError(f'{name}: unexpected Q3 table dimensions')
-        for filename, rows in zip(('scenario_metrics.csv', 'hourly_metrics.csv', 'member_metrics.csv', 'member_hourly_metrics.csv'), tables):
-            _q3_write_table(directory / name / filename, rows)
-        cost = evaluation['expected_community_objective_DKK']
-        previous = None if saved is None else saved.get('out_of_sample_expected_cost_DKK')
-        difference = None if previous is None else cost - previous
-        print(f'{name}: OOS cost {cost:.6f} DKK; difference from saved: {difference}')
-        summary.append({'strategy': name, 'expected_community_objective_DKK': cost,
-                        'saved_oos_cost_DKK': previous, 'difference_DKK': difference,
-                        'expected_capacity_exceedance_kWh': evaluation['expected_capacity_exceedance_kWh'],
-                        'capacity_violation_probability': evaluation['probability_of_capacity_exceedance']})
-    _q3_write_table(directory / 'summary_metrics.csv', summary)
-    metadata_path.write_text(json.dumps({'scenario_identity': identity, 'sources': {name: str(path) for name, _, path, _ in strategies},
-                                         'prices_DKK_per_kWh': {name: list(vector) for name, vector, _, _ in strategies}},
+                    hourly_rows.append({
+                        **base,
+                        'hour': t + 1,
+                        'internal_price_DKK_per_kWh': float(vector[t]),
+                        'day_ahead_price_DKK_per_kWh': float(community.energy_price[t]),
+                        'community_import_kW': c['community_import_kW'][t],
+                        'community_export_kW': c['community_export_kW'][t],
+                        'community_net_exchange_kW': c['community_net_exchange_kW'][t],
+                        'capacity_limit_kW': c['capacity_limit_kW'][t],
+                        'capacity_exceedance_kW': c['capacity_exceedance_kW'][t],
+                        'capacity_violated': bool(
+                            c['capacity_exceedance_kW'][t] > evaluation['tolerance']
+                        ),
+                    })
+                for cid, metrics in response_data['members'].items():
+                    member = source_members[sid][cid]
+                    schedule = response_data['member_results'][cid]
+                    gain = reference[sid][cid] - metrics['total_member_objective_DKK']
+                    attributes = {
+                        'consumer_id': cid,
+                        'archetype': member.archetype,
+                        'has_pv': member.has_pv,
+                        'has_battery': member.has_battery,
+                    }
+                    member_rows.append({
+                        **base,
+                        **attributes,
+                        **metrics,
+                        'reference_cost_DKK': reference[sid][cid],
+                        'gain_vs_R_DKK': gain,
+                        'individual_rationality': gain >= -1e-5,
+                    })
+                    for t in range(n):
+                        member_hourly.append({
+                            **base,
+                            **attributes,
+                            'hour': t + 1,
+                            'reference_load_kW': member.reference_load[t],
+                            'actual_load_kW': schedule.load_kW[t],
+                            'pv_generation_kW': schedule.pv_kW[t],
+                            'battery_charge_kW':
+                                schedule.charge_kW[t] if member.has_battery else 0,
+                            'battery_discharge_kW':
+                                schedule.discharge_kW[t] if member.has_battery else 0,
+                            'battery_soc_kWh':
+                                schedule.soc_kWh[t] if member.has_battery else '',
+                            'net_exchange_kW': schedule.net_exchange_kW[t],
+                            'absolute_load_deviation_kW': schedule.deviation_kW[t],
+                        })
+            expected = [
+                len(scenarios),
+                len(scenarios) * n,
+                len(scenarios) * len(community.members),
+                len(scenarios) * len(community.members) * n,
+            ]
+            tables = [scenario_rows, hourly_rows, member_rows, member_hourly]
+            if [len(table) for table in tables] != expected:
+                raise ValueError(f'{name} {method}: unexpected Q3 table dimensions')
+            method_dir = directory / name / method
+            for filename, rows in zip(
+                ('scenario_metrics.csv', 'hourly_metrics.csv',
+                 'member_metrics.csv', 'member_hourly_metrics.csv'),
+                tables,
+            ):
+                _q3_write_table(method_dir / filename, rows)
+            metrics = evaluation['responses'][method]
+            cost = metrics['expected_community_objective_DKK']
+            previous = (
+                None
+                if saved is None or method != 'independent'
+                else saved.get('out_of_sample_expected_cost_DKK')
+            )
+            difference = None if previous is None else cost - previous
+            print(
+                f'{name} ({method}): OOS cost {cost:.6f} DKK; '
+                f'difference from saved: {difference}'
+            )
+            summary.append({
+                'strategy': name,
+                'response_mode': method,
+                'expected_community_objective_DKK': cost,
+                'saved_oos_cost_DKK': previous,
+                'difference_DKK': difference,
+                'expected_capacity_exceedance_kWh':
+                    metrics['expected_capacity_exceedance_kWh'],
+                'capacity_violation_probability':
+                    metrics['probability_of_capacity_exceedance'],
+                'expected_independent_minus_optimistic_cost_DKK':
+                    evaluation['expected_independent_minus_optimistic_cost_DKK'],
+                'expected_pessimistic_minus_independent_cost_DKK':
+                    evaluation['expected_pessimistic_minus_independent_cost_DKK'],
+                'expected_pessimistic_minus_optimistic_cost_DKK':
+                    evaluation['expected_pessimistic_minus_optimistic_cost_DKK'],
+                'expected_tie_breaking_cost_range_DKK':
+                    evaluation['expected_tie_breaking_cost_range_DKK'],
+                'total_solver_runtime_seconds':
+                    metrics.get('total_solver_runtime_seconds'),
+            })
+    _q3_write_table(directory / f'summary_metrics_{response_mode}.csv', summary)
+    metadata_path.write_text(json.dumps({
+        'scenario_identity': identity,
+        'scenario_count': len(scenarios),
+        'seed': 999,
+        'response_mode': response_mode,
+        'optimal_face_tolerance_DKK': optimal_face_tolerance_DKK,
+        'price_source': price_sources,
+        'sources': price_sources,
+        'prices_DKK_per_kWh': {
+            name: list(vector) for name, vector, _, _ in strategies
+        },
+    },
                                         indent=2, allow_nan=False) + '\n', encoding='utf-8')
 
 
-def run_q3_saved_plots(output_dir, *, runs=None):
+def run_q3_saved_plots(output_dir, *, runs=None, plot_scope='postprocessing',
+                       scenario_count=5, seed=1):
     """Generate available Q3 figures from saved CSV/JSON; do not solve models."""
     from src.plotting import (plot_q3_implementation_gap, plot_q3_cost_distribution,
         plot_q3_manager_surplus, plot_q3_import_profiles, plot_q3_congestion_heatmap,
-        plot_q3_cost_breakdown)
+        plot_q3_cost_breakdown, load_q3_response_plot_data,
+        plot_q3_response_cost_decomposition, plot_q3_response_import_profiles,
+        plot_q3_response_cost_distribution, plot_q3_response_manager_surplus)
 
     folder = Path(output_dir) / 'Q3' / 'postprocessing'
     figures = Path(output_dir) / 'Q3' / 'figures'
+    if plot_scope not in ('postprocessing', 'fixed-price-responses', 'all'):
+        raise ValueError(f'Unsupported Q3 plot scope: {plot_scope}')
+    if plot_scope == 'fixed-price-responses' and runs:
+        raise ValueError('--q3-runs cannot be combined with fixed-price response plots')
+    if plot_scope in ('fixed-price-responses', 'all'):
+        evaluation_dir = (
+            Path(output_dir) / 'Q3' / 'fixed_price'
+            / f'uncertain_N{scenario_count}_seed{seed}'
+        )
+        response_data = load_q3_response_plot_data(evaluation_dir)
+        settings = response_data['settings']
+        if int(settings['scenario_count']) != scenario_count or int(settings['seed']) != seed:
+            raise ValueError(
+                f'{evaluation_dir}: scenario count or seed does not match the requested plot settings'
+            )
+        response_figures = figures / 'fixed_price' / evaluation_dir.name
+        plot_q3_response_cost_decomposition(response_data, response_figures)
+        plot_q3_response_import_profiles(response_data, response_figures)
+        plot_q3_response_cost_distribution(response_data, response_figures)
+        plot_q3_response_manager_surplus(response_data, response_figures)
+    if plot_scope == 'fixed-price-responses':
+        return
+
     saved = _q3_saved_runs(output_dir, runs)
     comparison = [{'strategy': path.stem, **data} for path, data in saved if data.get('solution_available')]
     if comparison:
         plot_q3_implementation_gap(comparison, figures)
-    names = ['Deterministic_DP'] + [path.stem for path, data in saved if data.get('solution_available')]
     scenarios, hourly = {}, {}
+    names = ['Deterministic_DP'] + [
+        path.stem for path, data in saved if data.get('solution_available')
+    ]
     for name in names:
-        scenario_path = folder / name / 'scenario_metrics.csv'
-        hourly_path = folder / name / 'hourly_metrics.csv'
-        if not scenario_path.is_file() or not hourly_path.is_file():
-            print(f'{name}: detailed postprocessing CSVs missing; skipping detailed figures for this run')
-            continue
-        with scenario_path.open(encoding='utf-8', newline='') as stream:
-            scenarios[name] = list(csv.DictReader(stream))
-        with hourly_path.open(encoding='utf-8', newline='') as stream:
-            hourly[name] = list(csv.DictReader(stream))
+        method_paths = [
+            (method, folder / name / method)
+            for method in ('independent', 'optimistic', 'pessimistic')
+        ]
+        available = [(method, path) for method, path in method_paths if path.is_dir()]
+        if not available:
+            available = [('', folder / name)]
+        for method, method_path in available:
+            scenario_path = method_path / 'scenario_metrics.csv'
+            hourly_path = method_path / 'hourly_metrics.csv'
+            label = f'{name} ({method})' if method else name
+            if not scenario_path.is_file() or not hourly_path.is_file():
+                print(
+                    f'{label}: detailed postprocessing CSVs missing; '
+                    'skipping detailed figures for this run'
+                )
+                continue
+            with scenario_path.open(encoding='utf-8', newline='') as stream:
+                scenarios[label] = list(csv.DictReader(stream))
+            with hourly_path.open(encoding='utf-8', newline='') as stream:
+                hourly[label] = list(csv.DictReader(stream))
     if scenarios:
         plot_q3_cost_distribution(scenarios, figures)
         plot_q3_manager_surplus(scenarios, figures)
