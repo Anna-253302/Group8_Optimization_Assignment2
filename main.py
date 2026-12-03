@@ -26,7 +26,10 @@ import gurobipy as gp
 from gurobipy import GRB
 
 from src.data_loader import (load_community, list_communities, with_contract, with_preference_scenario)
-from src.model import (CommunityModel, solve_community, reference_exceedance_range, solve_fixed_price_member, follower_exchange_ranges, StochasticPricingModel)
+from src.model import (
+    CommunityModel, StochasticPricingModel, follower_exchange_ranges, reference_exceedance_range,
+    solve_community, solve_fixed_price_member, solve_individual_contracts, solve_ir_priorities,
+)
 from src.analysis import (
     analyse_reference,
     analyse_individual_contracts,
@@ -43,6 +46,9 @@ from src.analysis import (
     load_dp_report_data,
     export_dp_analysis,
     evaluate_fixed_prices_under_uncertainty,
+    calculate_q3_reference_costs,
+    q3_mean_member_losses,
+    q3_scenario_weights,
 )
 from src.plotting import (plot_feeder_import, plot_settlement, plot_contract_sensitivity,
                           plot_dp_contract_study, plot_dp_member_comparison, plot_dp_response_ranges,
@@ -64,6 +70,13 @@ CONTRACT_STUDIES = {
         "parameter": "cap_factor",
         "base_attribute": "capacity_limit_daily_energy_factor",
     },
+}
+
+Q3_REPORT_CASES = {
+    "Nominal": "Deterministic_DP",
+    "Risk-neutral": "RN_expected_BB_soft_I_expected_N5_seed1",
+    "CVaR": "RN_expected_BB_CVaR_a0p7_lambda0p5_soft_I_expected_N5_seed1",
+    "Scenario-wise IR": "RN_expected_BB_soft_I_scenario_N5_seed1",
 }
 
 
@@ -143,7 +156,7 @@ def run_dp_cap_only(community, output_dir, *, verbose=False, budget_balance=Fals
     """Solve each of DP/R/I/C once and report the deterministic Q2 experiment.
 
     output_dir is the DP directory; Q1 runners and their exports
-    are separate. IR optionally adds participation constraints against Model R to BB.
+    are separate. IR optionally adds participation constraints against Model I to BB.
     """
     started = time.perf_counter()
     price_bound_extension = float(price_bound_extension)
@@ -162,7 +175,7 @@ def run_dp_cap_only(community, output_dir, *, verbose=False, budget_balance=Fals
             options['price_bound_extension'] = price_bound_extension
         if kind == 'DP' and individual_rationality:
             options.update(individual_rationality=True, reference_costs_DKK={
-                cid: result.objective_DKK for cid, result in results['R'].items()})
+                cid: result.objective_DKK for cid, result in results['I'].items()})
         results[kind] = solve_community(community, model_type=kind, verbose=verbose, **options)
     analysis = analyse_dp(community, results['R'], results['I'], results['C'], results['DP'])
     output_path = export_dp_analysis(analysis, output_dir)
@@ -186,7 +199,7 @@ def run_dp_cap_only(community, output_dir, *, verbose=False, budget_balance=Fals
     print(f"Manager surplus: {s['manager_surplus_DKK']:.6f} DKK; budget balanced: {s['manager_budget_balanced']} ({requirement})")
     print('Members worse off vs R:', ', '.join(s['worse_off_vs_R']) or 'none')
     if individual_rationality:
-        print('Individual rationality against Model R: enforced and validated for all members')
+        print('Individual rationality against Model I: enforced and validated for all members')
     print('Members worse off vs I:', ', '.join(s['worse_off_vs_I']) or 'none')
     print(f"Accounting residual: {s['accounting_identity_residual_DKK']:.3g} DKK; validation: PASS")
     print(f'DP results saved to {output_path} ({time.perf_counter() - started:.1f} s)')
@@ -273,22 +286,22 @@ def diagnose_bb_ir_feasibility(community, reference_results, *, price_bound_exte
 
 
 def diagnose_bb_ir_slacks(community, reference_results, *, price_bound_extension: float = 0.0,
-                         bb_warm_start: bool = False, output_dir=None):
-    """Minimize IR violations (DKK), optionally reusing a validated BB incumbent.
+                         bb_warm_start: bool = False, output_dir=None, time_limit=300):
+    """Minimize IR violations, then cost, optionally starting from a BB incumbent.
 
     Warm mode solves BB first, then adds IR slacks to the SAME model. All old
     primal, dual and binary values become starts, never fixed bounds. Each
-    solve has a 300-second limit. Optional output_dir retains logs, full .sol
+    priority uses the supplied time limit. Optional output_dir retains logs, full .sol
     checkpoints and a JSON diagnosis; ordinary Q1/Q2 result files are untouched.
     """
     reference_costs = {cid: float(result.objective_DKK) for cid, result in reference_results.items()}
     if set(reference_costs) != set(community.member_ids):
         raise ValueError('Reference costs must match all community members')
     if not all(np.isfinite(value) for value in reference_costs.values()):
-        raise ValueError('Model R reference costs must be finite')
+        raise ValueError('Model I reference costs must be finite')
     optimization = CommunityModel(
         community, model_type='DP', budget_balance=True, individual_rationality=False,
-        verbose=True, price_bound_extension=price_bound_extension)
+        verbose=True, price_bound_extension=price_bound_extension, reduce_kkt=True)
     model = optimization.model
     directory = Path(output_dir) if output_dir is not None else None
     if directory is not None:
@@ -309,7 +322,7 @@ def diagnose_bb_ir_slacks(community, reference_results, *, price_bound_extension
         if bb_warm_start:
             if directory is not None:
                 model.Params.LogFile = str(directory / 'bb.log')
-            model.Params.TimeLimit = 300
+            model.Params.TimeLimit = time_limit
             print('\n=== STAGE 1: FIND A BUDGET-BALANCED START ===')
             model.optimize()
             seed_report = dict(solver_status=int(model.Status), solution_count=int(model.SolCount),
@@ -358,8 +371,6 @@ def diagnose_bb_ir_slacks(community, reference_results, *, price_bound_extension
         for cid in member_ids:
             model.addConstr(optimization.follower_dual_objectives[cid]
                             <= reference_costs[cid] + slacks[cid], name=f'ir_relaxed_{cid}')
-        # Diagnostic only: the ordinary community-cost objective is unchanged.
-        model.setObjective(gp.quicksum(slacks[cid] for cid in member_ids), GRB.MINIMIZE)
         if bb_warm_start:
             model.update()
             for var, value in start_values:
@@ -369,24 +380,19 @@ def diagnose_bb_ir_slacks(community, reference_results, *, price_bound_extension
             if directory is not None:
                 model.Params.LogFile = str(directory / 'ir_slack.log')
             print('\n=== STAGE 2: MINIMIZE IR SLACK FROM THE BB START ===')
-        model.Params.TimeLimit = 300
         model.Params.MIPFocus = 1
         model.Params.OutputFlag = 1
-        model.optimize()  # Keep the default SolutionLimit; improve the slack objective.
+        priorities = solve_ir_priorities(model, slacks, original_objective, time_limit)
         names = {GRB.OPTIMAL: 'OPTIMAL', GRB.INFEASIBLE: 'INFEASIBLE',
                  GRB.TIME_LIMIT: 'TIME_LIMIT', GRB.SOLUTION_LIMIT: 'SOLUTION_LIMIT',
                  GRB.INTERRUPTED: 'INTERRUPTED', GRB.INF_OR_UNBD: 'INF_OR_UNBD',
                  GRB.UNBOUNDED: 'UNBOUNDED'}
-        try:
-            bound = float(model.ObjBound)
-            if not np.isfinite(bound):
-                bound = None
-        except (gp.GurobiError, AttributeError):
-            bound = None
+        primary = priorities['shortfall']
+        bound = primary['best_bound_DKK']
         report = dict(solver_status=model.Status,
                       solver_status_name=names.get(model.Status, f'STATUS_{model.Status}'),
                       solution_count=model.SolCount, runtime_seconds=model.Runtime,
-                      best_bound_DKK=bound)
+                      best_bound_DKK=bound, ir_benchmark='I', priority_results=priorities)
         if bb_warm_start:
             report['bb_seed'] = seed_report
         print('\n=== DP + BB IR-SLACK DIAGNOSTIC ===')
@@ -410,7 +416,7 @@ def diagnose_bb_ir_slacks(community, reference_results, *, price_bound_extension
                 payments += payment
                 local_cost += local
             rows.sort(key=lambda row: row['ir_violation_DKK'], reverse=True)
-            best_slack = float(model.ObjVal)  # Total slack, NOT community cost.
+            best_slack = primary['incumbent_DKK']
             total_slack = sum(row['slack_DKK'] for row in rows)
             actual_violation = sum(row['ir_violation_DKK'] for row in rows)
             maximum_ir = max((row['ir_violation_DKK'] for row in rows), default=0.0)
@@ -420,18 +426,18 @@ def diagnose_bb_ir_slacks(community, reference_results, *, price_bound_extension
             bb_residual = payments - external
             cost_residual = actual_cost - external - local_cost
             slack_residual = actual_violation - total_slack
-            gap = float(model.MIPGap)
+            gap = primary['mip_gap']
             passed = bool(np.all(np.isfinite([best_slack, actual_cost, external, payments, local_cost,
                                              *(value for row in rows for key, value in row.items()
                                                if key != 'consumer_id')]))
                           and all(row['slack_DKK'] >= -tolerance
                                   and row['ir_violation_DKK'] <= row['slack_DKK'] + tolerance
                                   for row in rows)
-                          and abs(best_slack - total_slack) <= tolerance
+                                  and total_slack <= priorities['shortfall_ceiling_DKK'] + tolerance
                           and max(dual_residuals) <= tolerance
                           and abs(bb_residual) <= tolerance and abs(cost_residual) <= tolerance)
             report.update(best_total_ir_slack_DKK=best_slack,
-                          mip_gap=gap if np.isfinite(gap) else None,
+                          mip_gap=gap,
                           actual_community_cost_DKK=actual_cost, external_bill_DKK=external,
                           total_payments_DKK=payments, bb_residual_DKK=bb_residual,
                           maximum_ir_violation_DKK=maximum_ir,
@@ -442,13 +448,13 @@ def diagnose_bb_ir_slacks(community, reference_results, *, price_bound_extension
                           violating_member_count=sum(row['ir_violation_DKK'] > tolerance for row in rows),
                           members=rows, validation_passed=passed)
             print(f'Best total IR slack [DKK]: {best_slack:.9f}')
-            print(f'MIP gap: {gap:.6%}' if np.isfinite(gap) else 'MIP gap: unavailable')
+            print(f'IR priority MIP gap: {gap:.6%}' if gap is not None else 'IR priority MIP gap: unavailable')
             print(f'Actual community cost [DKK]: {actual_cost:.9f}')
             print(f'BB residual [DKK]: {bb_residual:.9g}')
             print(f'Maximum / total actual IR violation [DKK]: {maximum_ir:.9g} / {actual_violation:.9g}')
             print(f'Actual violation minus total slack [DKK]: {slack_residual:.9g}')
             print(f'Community-cost reconstruction residual [DKK]: {cost_residual:.9g}')
-            print(f'{"Member":<16} {"R cost":>12} {"DP cost":>12} {"IR violation":>14} {"IR slack":>12}  [DKK]')
+            print(f'{"Member":<16} {"I cost":>12} {"DP cost":>12} {"IR violation":>14} {"IR slack":>12}  [DKK]')
             for row in rows:
                 print(f"{row['consumer_id']:<16} {row['reference_cost_DKK']:>12.6f} "
                       f"{row['settled_cost_DKK']:>12.6f} {row['ir_violation_DKK']:>14.6f} "
@@ -469,7 +475,7 @@ def diagnose_bb_ir_slacks(community, reference_results, *, price_bound_extension
             conclusion = 'no feasible diagnostic incumbent; minimum IR relaxation remains unresolved'
             print('No feasible diagnostic incumbent was found.')
         report['feasibility_conclusion'] = conclusion
-        if bb_warm_start and model.SolCount > 0 and report['validation_passed'] and directory is not None:
+        if model.SolCount > 0 and report['validation_passed'] and directory is not None:
             model.write(str(directory / 'ir_slack_best.sol'))
         print(f'Conclusion: {conclusion}')
         save_report(report)
@@ -655,7 +661,7 @@ def run_dp_contract_sensitivity(community, output_dir, *, cap_factors=None, time
     """Q2 cap study: common benchmarks, supporting-price certificates and bounded searches.
 
     Recompute I/C per contract, keep R fixed, and verify actual follower responses.
-    Impossible hard-IR points are certified by C>R; valid C-price witnesses avoid
+    Impossible hard-IR points are certified by C>I; valid C-price witnesses avoid
     unnecessary MILPs. Search failure stays unresolved. No price discrimination,
     transfers, extra physical flexibility or changed billing is introduced.
     """
@@ -669,10 +675,11 @@ def run_dp_contract_sensitivity(community, output_dir, *, cap_factors=None, time
     folder = Path(output_dir); folder.mkdir(parents=True, exist_ok=True)
     reference = solver(community, model_type='R')
     reference_total = sum(v.objective_DKK for v in reference.values())
-    reference_costs = {k:v.objective_DKK for k,v in reference.items()}
     rows, ranges, records = [], [], []
     for factor, case in zip(factors, cases):
         individual = solver(case, model_type='I')
+        reference_costs = {cid: member.objective_DKK for cid, member in individual.items()}
+        individual_total = sum(reference_costs.values())
         central = solver(case, model_type='C')
         witness = central_price_witness(case, central)
         witness_checks = validate_dp_responses(case, witness)
@@ -695,13 +702,13 @@ def run_dp_contract_sensitivity(community, output_dir, *, cap_factors=None, time
         selected = {'C-supported DP':dict(members=witness_analysis.members)}
         bb = witness if witness_analysis.summary['manager_budget_balanced'] else None
         for variant in ('BB','BB_IR'):
-            if variant == 'BB_IR' and central.objective_DKK > reference_total+1e-5:
+            if variant == 'BB_IR' and central.objective_DKK > individual_total+1e-5:
                 row = dict.fromkeys(base)
                 row.update(cap_factor=factor, cap_kW=float(case.contract.capacity_limit_kW[0]),
-                           variant=variant, outcome='PROVEN_INFEASIBLE', method='aggregate affordability: C > R',
+                           variant=variant, outcome='PROVEN_INFEASIBLE', method='aggregate affordability: C > I',
                            C_cost_DKK=central.objective_DKK, R_cost_DKK=reference_total,
                            I_cost_DKK=base['I_cost_DKK'], lower_bound_DKK=central.objective_DKK,
-                           necessary_soft_IR_DKK=central.objective_DKK-reference_total,
+                           necessary_soft_IR_DKK=central.objective_DKK-individual_total,
                            optimality_certified=False)
                 rows.append(row)
                 continue
@@ -740,6 +747,8 @@ def run_dp_contract_sensitivity(community, output_dir, *, cap_factors=None, time
             rows.append(row)
             records.append(dict(cap_factor=factor, variant=variant, **meta))
             print(f"Q2 cap={factor:g}, {variant}: {row['outcome']}; cost={row['community_cost_DKK']}", flush=True)
+        for row in rows:
+            row['ir_benchmark'] = 'I'
         export_dp_study(rows, ranges, records, folder)
         if np.isclose(factor, community.contract.capacity_limit_daily_energy_factor):
             plot_dp_member_comparison(selected, folder)
@@ -962,7 +971,7 @@ def run_q3_fixed_price_evaluation(
                 gain = reference_cost - metric["total_member_objective_DKK"]
                 metric.update({
                     "reference_cost_DKK": reference_cost,
-                    "gain_vs_R_DKK": gain,
+                    "gain_vs_I_DKK": gain,
                     "individual_rationality": gain >= -1e-5,
                 })
                 member_metrics[cid] = metric
@@ -1168,7 +1177,7 @@ def run_q3_fixed_price_evaluation(
                     **attributes,
                     **metrics,
                     "reference_cost_DKK": reference_cost,
-                    "gain_vs_R_DKK": gain,
+                    "gain_vs_I_DKK": gain,
                     "individual_rationality": gain >= -1e-5,
                 })
                 for t in range(member.n_hours):
@@ -1353,6 +1362,10 @@ def main() -> None:
                     help="Per-MILP time limit in the Q2 cap study [seconds]")
     ap.add_argument("--q3-expected-bb", action="store_true", help="Enforce expected budget balance in stochastic pricing",)
     ap.add_argument("--q3-expected-ir", action="store_true", help="Enforce expected individual rationality",)
+    ap.add_argument("--q3-soft-ir", choices=("expected", "scenario"),
+                    help="Use exact expected BB and minimize Model I IR shortfalls before cost")
+    ap.add_argument("--q3-start", type=Path,
+                    help="Verified matching BB-only or soft-IR .sol or .mst with its JSON sidecar")
     ap.add_argument( "--q3-risk-weight", type=float, default=0.0, help="CVaR risk weight (0 = risk-neutral)" )
     ap.add_argument("--q3-cvar-alpha", type=float, default=0.95, help="CVaR confidence level")
     ap.add_argument(
@@ -1372,12 +1385,16 @@ def main() -> None:
     q3_saved.add_argument('--q3-plots', action='store_true', help='Plot saved Q3 results without solving')
     ap.add_argument(
         '--q3-plot-scope',
-        choices=('postprocessing', 'fixed-price-responses', 'all'),
+        choices=('postprocessing', 'fixed-price-responses', 'report', 'all'),
         default='postprocessing',
         help='Saved Q3 plots to generate (default: postprocessing)',
     )
     ap.add_argument('--q3-runs', nargs='+', help='Stems of stochastic result files to include')
     args = ap.parse_args()
+    if args.q3_soft_ir and (not args.q3_optimize or args.q3_expected_ir):
+        ap.error("--q3-soft-ir requires --q3-optimize and replaces --q3-expected-ir")
+    if args.q3_start and not args.q3_soft_ir:
+        ap.error("--q3-start is for --q3-optimize with --q3-soft-ir")
     if args.report_plots and (args.sensitivity or args.ir_slack_check or args.feasibility_check
                              or args.q3_scenarios or args.q3_evaluate or args.validate_fixed_prices
                              or args.settlement or args.reference_diagnostics or args.budget_balance
@@ -1388,8 +1405,8 @@ def main() -> None:
         ap.error("--q3-scenario-count must be a positive integer")
     if args.q3_plot_scope != 'postprocessing' and not args.q3_plots:
         ap.error('--q3-plot-scope requires --q3-plots')
-    if args.q3_plot_scope == 'fixed-price-responses' and args.q3_runs:
-        ap.error('--q3-runs cannot be combined with --q3-plot-scope fixed-price-responses')
+    if args.q3_plot_scope in ('fixed-price-responses', 'report') and args.q3_runs:
+        ap.error(f'--q3-runs cannot be combined with --q3-plot-scope {args.q3_plot_scope}')
     if args.q3_scenarios and args.q3_evaluate:
         ap.error("--q3-scenarios and --q3-evaluate are mutually exclusive")
     if args.q3_response_mode != "independent" and not (
@@ -1439,8 +1456,8 @@ def main() -> None:
         ap.error("Q2 study requires --model DP --sensitivity cap with unchanged price bounds; it compares all variants")
     if not np.isfinite(args.dp_time_limit) or args.dp_time_limit <= 0:
         ap.error("--dp-time-limit must be positive and finite")
-    if args.dp_time_limit != 300 and not (args.model == "DP" and args.sensitivity):
-        ap.error("--dp-time-limit is for --model DP --sensitivity cap")
+    if args.dp_time_limit != 300 and not (args.model == "DP" and (args.sensitivity or args.ir_slack_check)):
+        ap.error("--dp-time-limit is for the Q2 cap study or IR-slack check")
     if (args.settlement or args.sensitivity) and args.model not in ("all", "DP"):
         ap.error("--settlement/--sensitivity requires --model all to calculate both member benchmarks")
     if (args.discount_values or args.cap_factors or args.no_refine) and not args.sensitivity:
@@ -1498,12 +1515,14 @@ def main() -> None:
             output_dir,
             n=args.q3_scenario_count,
             seed=args.q3_seed,
-            expected_bb=args.q3_expected_bb,
+            expected_bb=args.q3_expected_bb or bool(args.q3_soft_ir),
             expected_ir=args.q3_expected_ir,
             risk_weight=args.q3_risk_weight,
             cvar_alpha=args.q3_cvar_alpha,
             chance_epsilon=args.q3_chance_epsilon,
             time_limit=args.q3_time_limit,
+            soft_ir=args.q3_soft_ir,
+            start_path=args.q3_start,
         )
         return
     if args.q3_evaluate:
@@ -1536,14 +1555,14 @@ def main() -> None:
         for member in community.members:
             print(member.summary(), "\n")
     if args.feasibility_check or args.ir_slack_check:
-        reference = solve_community(community, model_type='R', verbose=args.verbose_solver)
+        reference = solve_individual_contracts(community, verbose=args.verbose_solver)
         if args.ir_slack_check:
-            options = dict(price_bound_extension=args.price_bound_extension)
-            if args.bb_warm_start:
-                label = format(args.price_bound_extension, '.12g').replace('.', 'p')
-                options.update(bb_warm_start=True,
-                               output_dir=output_dir / 'DP' / 'diagnostics' / f'bb_ir_delta_{label}')
-            diagnose_bb_ir_slacks(community, reference, **options)
+            label = format(args.price_bound_extension, '.12g').replace('.', 'p')
+            diagnose_bb_ir_slacks(
+                community, reference, price_bound_extension=args.price_bound_extension,
+                bb_warm_start=args.bb_warm_start, time_limit=args.dp_time_limit,
+                output_dir=output_dir / 'DP' / 'diagnostics' / f'bb_ir_I_delta_{label}',
+            )
         else:
             diagnose_bb_ir_feasibility(community, reference, price_bound_extension=args.price_bound_extension)
         return
@@ -1813,7 +1832,67 @@ def _q3_mip_start_acceptance(log_path):
     return None
 
 
-def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, expected_ir=False, risk_weight=0.0, cvar_alpha=0.95, chance_epsilon=None, time_limit=300):
+def load_q3_financial_start(optimization, path, identity):
+    """Project a verified start onto the reduced KKT and initialize Model I slacks."""
+    meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    if (path.suffix not in (".sol", ".mst")
+            or meta.get("warm_start_identity") != identity
+            or not meta.get("expected_budget_balance")
+            or (meta.get("solution_file_sha256") or meta.get("start_sha256")) != _q3_file_sha256(path)):
+        raise ValueError(f"{path}: warm start does not match data, expected BB, or file hash")
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.startswith("#"):
+            key, value = line.split()
+            values[key] = float(value)
+    if not meta.get("reduced_kkt"):
+        for old_dual, transfers in optimization.kkt_start_dual_transfers.items():
+            amount = values.get(old_dual, 0)
+            if amount <= 0 or values.get(old_dual.removesuffix("_dual") + "_active", 1) < 0.5:
+                continue
+            for name, fraction in transfers:
+                dual = name + "_dual"
+                values[dual] = values.get(dual, 0) + amount * fraction
+                values[name + "_active"] = 1
+    prices = np.array([values[f"price[{t}]"] for t in optimization.T])
+    margins = {cid: [] for cid in optimization.community.member_ids}
+    for scenario in optimization.scenarios:
+        for member in scenario["members"]:
+            cid, sid = member.consumer_id, scenario["id"]
+            cost = solve_fixed_price_member(member, prices).objective_DKK
+            margin = cost - optimization.reference_costs_DKK[sid][cid]
+            weight = 1.0 if optimization.soft_ir == "scenario" else scenario["probability"]
+            margins[cid].append(weight * margin)
+    for cid, shortfalls in margins.items():
+        shortfall = max(shortfalls) if optimization.soft_ir == "scenario" else sum(shortfalls)
+        values[f"ir_slack[{cid}]"] = max(0.0, shortfall) + 1e-8
+    optimization.model.update()
+    if optimization.cvar_cost is not None:
+        costs = []
+        for scenario in optimization.scenarios:
+            expression = optimization.scenario_cost[scenario["id"]]
+            terms = [(expression.getVar(k).VarName, expression.getCoeff(k))
+                     for k in range(expression.size())]
+            if not all(name in values for name, _ in terms):
+                break
+            cost = expression.getConstant() + sum(values[name] * coef for name, coef in terms)
+            costs.append((cost, scenario["probability"], scenario["id"]))
+        if len(costs) == len(optimization.scenarios):
+            costs.sort()
+            threshold_index = np.searchsorted(np.cumsum([p for _, p, _ in costs]), optimization.cvar_alpha)
+            threshold = costs[min(threshold_index, len(costs) - 1)][0]
+            values["cvar_eta"] = threshold
+            for cost, _, sid in costs:
+                values[f"cvar_excess[{sid}]"] = max(0.0, cost - threshold)
+    for var in optimization.model.getVars():
+        if var.VarName in values:
+            var.Start = values[var.VarName]
+    return values
+
+
+def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, expected_ir=False,
+                      risk_weight=0.0, cvar_alpha=0.95, chance_epsilon=None, time_limit=300,
+                      soft_ir=None, start_path=None):
 
     # 1. Generate training scenarios
     scenarios = prepare_q3_scenarios(
@@ -1827,6 +1906,8 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
     variant = _q3_stochastic_variant(
         variant_prefix, expected_bb, expected_ir, risk_weight, cvar_alpha
     )
+    if soft_ir:
+        variant += f"_soft_I_{soft_ir}"
     result_path = _q3_stochastic_result_path(
         output_dir, variant, n, seed, chance_epsilon
     )
@@ -1836,37 +1917,13 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
     # 2. Optimize stochastic prices
 
     # Reference costs for Expected IR
-    reference_costs_DKK = None
-
-    if expected_ir:
-        reference_costs_DKK = {}
-
-        for scenario in scenarios:
-            s = scenario["id"]
-
-            # Use scenario-specific reference loads and minimum energy
-            scenario_community = replace(
-                community,
-                members=scenario["members"],
-            )
-
-            # Model R: no community contract
-            reference_results = solve_community(
-                scenario_community,
-                model_type="R",
-            )
-
-            reference_costs_DKK[s] = {
-                cid: float(member_result.objective_DKK)
-                for cid, member_result in reference_results.items()
-            }
-
-        print("Scenario-specific Model R benchmarks computed")
+    reference_costs_DKK = calculate_q3_reference_costs(community, scenarios) if expected_ir or soft_ir else None
 
     optimization = StochasticPricingModel(
         community, scenarios, verbose=True, expected_budget_balance=expected_bb, expected_individual_rationality=expected_ir, reference_costs_DKK=reference_costs_DKK,
         risk_weight=risk_weight, cvar_alpha=cvar_alpha,
-        chance_epsilon=chance_epsilon, time_limit=time_limit,
+        chance_epsilon=chance_epsilon, time_limit=time_limit, soft_ir=soft_ir,
+        reduce_kkt=bool(soft_ir),
     ).build()
 
     warm_start_info = {
@@ -1876,7 +1933,16 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
         "log_file": None,
         "reason": "Chance constraints are disabled.",
     }
-    if chance_epsilon is not None:
+    if start_path is not None:
+        if start_path.resolve() == result_path.with_suffix(".sol").resolve():
+            raise ValueError("Choose a start from a different result path to preserve its checkpoint")
+        log_path = result_path.with_suffix(".log")
+        log_path.unlink(missing_ok=True)
+        optimization.model.Params.LogFile = str(log_path)
+        load_q3_financial_start(optimization, start_path, warm_start_identity)
+        warm_start_info.update(submitted=True, source_solution=str(start_path), log_file=str(log_path),
+                               reason="Verified expected-budget-balance start")
+    elif chance_epsilon is not None and not soft_ir:
         risk_neutral_variant = _q3_stochastic_variant(
             "RN", expected_bb, expected_ir, 0.0, cvar_alpha
         )
@@ -1927,6 +1993,11 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
     solver_status_name = status_names.get(
         result["solver_status"], str(result["solver_status"])
     )
+    financial_metadata = dict(
+        run_id=result_path.stem, soft_ir_mode=soft_ir, ir_benchmark="I" if reference_costs_DKK else None,
+        reduced_kkt=bool(soft_ir), priority_results=result["priority_results"],
+        best_bound_DKK=result["best_bound_DKK"],
+    )
 
     if not result["has_solution"]:
         print("\n=== Q3 STOCHASTIC RESULTS ===")
@@ -1953,6 +2024,7 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
             print(f"Runtime:                             {result['runtime_seconds']:.2f} s")
 
         failure_payload = {
+            **financial_metadata,
             "in_sample_count": n,
             "in_sample_seed": seed,
             "out_of_sample_count": 100,
@@ -2055,6 +2127,42 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
         abs(row["duality_error_DKK"])
         for row in member_diagnostics
     )
+    if soft_ir:
+        probabilities = {s["id"]: s["probability"] for s in scenarios}
+        margins = {cid: [] for cid in community.member_ids}
+        for row in member_diagnostics:
+            sid, cid = row["scenario"], row["consumer_id"]
+            difference = row["independent_cost_DKK"] - reference_costs_DKK[sid][cid]
+            margins[cid].append(difference if soft_ir == "scenario" else probabilities[sid] * difference)
+        shortfalls = {cid: max(0.0, max(values) if soft_ir == "scenario" else sum(values))
+                      for cid, values in margins.items()}
+        slacks = result["ir_slacks_DKK"]
+        if any(value > slacks[cid] + 1e-4 for cid, value in shortfalls.items()):
+            raise ValueError("Independent Model I shortfalls exceed fitted slacks")
+        surplus = 0.0
+        beta = community.contract.tariff_discount_ratio
+        buy = community.energy_price + (1 - beta) * community.import_tariff
+        sell = community.energy_price - (1 - beta) * community.export_tariff
+        for scenario in scenarios:
+            sid = scenario["id"]
+            blocks = [optimization.blocks[sid, cid] for cid in community.member_ids]
+            net = np.sum([[block.net_exchange[t].getValue() for t in optimization.T]
+                          for block in blocks], axis=0)
+            imp, exp = np.maximum(0, net), np.maximum(0, -net)
+            excess = np.maximum(0, imp - community.contract.capacity_limit_kW)
+            for actual, variables in ((imp, optimization.imports), (exp, optimization.exports),
+                                      (excess, optimization.exceedance)):
+                if not np.allclose(actual, [variables[sid][t].X for t in optimization.T], atol=1e-5, rtol=0):
+                    raise ValueError(f"Scenario {sid}: reconstructed meter differs from the fit")
+            bill = buy @ imp - sell @ exp + community.contract.penalty_DKK_per_kWh * excess.sum()
+            local = sum(block.physical_cost.getValue() + block.disutility_cost.getValue() for block in blocks)
+            if abs(bill + local - result["scenario_costs_DKK"][sid]) > 1e-4:
+                raise ValueError(f"Scenario {sid}: reconstructed community cost differs from the fit")
+            surplus += probabilities[sid] * (result["prices"] @ net - bill)
+        if abs(surplus) > 1e-4 or abs(surplus - result["expected_manager_surplus_DKK"]) > 1e-4:
+            raise ValueError("Expected budget balance fails validation")
+        financial_metadata.update(ir_slacks_DKK=slacks, reconstructed_ir_shortfalls_DKK=shortfalls,
+                                  reconstructed_expected_manager_surplus_DKK=surplus)
 
     max_exchange_difference = max(
         row["maximum_exchange_difference_kW"]
@@ -2193,6 +2301,7 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
 
     # 12. Save JSON results
     payload = {
+        **financial_metadata,
         "in_sample_count": n,
         "in_sample_seed": seed,
         "out_of_sample_count": 100,
@@ -2253,6 +2362,7 @@ def run_q3_stochastic(community, output_dir, *, n=5, seed=1, expected_bb=False, 
         "maximum_exchange_difference_kW": max_exchange_difference,
 
         "solver_status": result["solver_status"],
+        "solver_status_name": solver_status_name,
         "mip_gap": result["mip_gap"],
         "runtime_seconds": result["runtime_seconds"],
         "time_limit_seconds": result["time_limit_seconds"],
@@ -2325,8 +2435,6 @@ def run_q3_postprocessing(
     optimal_face_tolerance_DKK=1e-6,
 ):
     """Evaluate saved prices on common OOS scenarios and response methods."""
-    from src.analysis import calculate_q3_reference_costs
-
     directory = Path(output_dir) / 'Q3' / 'postprocessing'
     scenarios = prepare_q3_scenarios(community, n=100, seed=999)
     identity = _q3_warm_start_identity(community, scenarios, 100, 999)
@@ -2341,10 +2449,28 @@ def run_q3_postprocessing(
         if old.get('scenario_identity') != identity:
             raise ValueError('Existing postprocessing uses different scenarios or community data')
     stochastic = _q3_saved_runs(output_dir, runs)
-    dp_path = Path(output_dir) / 'DP' / 'cap_only.json'
-    dp = json.loads(dp_path.read_text(encoding='utf-8'))
-    prices = [row['dp_internal_price_DKK_per_kWh'] for row in sorted(dp['hourly'], key=lambda row: row['hour'])]
-    strategies = [('Deterministic_DP', prices, dp_path, None)]
+    revised = [(path, data) for path, data in stochastic if data.get('soft_ir_mode')]
+    if revised:
+        if runs is None:
+            stochastic = revised
+        elif len(revised) != len(stochastic):
+            raise ValueError('Choose soft Model I runs for the financially matched comparison')
+        baseline_path = _q3_stochastic_result_path(output_dir, 'RN_expected_BB_soft_I_expected', 1, 1, None)
+        baseline = json.loads(baseline_path.read_text(encoding='utf-8'))
+        if (not baseline.get('solution_available') or baseline.get('soft_ir_mode') != 'expected'
+                or baseline.get('ir_benchmark') != 'I' or not baseline.get('expected_budget_balance')
+                or baseline.get('in_sample_count') != 1 or baseline.get('in_sample_seed') != 1):
+            raise ValueError('A feasible nominal Model I soft-IR baseline is required')
+        if any(data.get('ir_benchmark') != 'I' or not data.get('expected_budget_balance')
+               or data.get('in_sample_seed') != 1 for _, data in stochastic):
+            raise ValueError('Matched fits require Model I, expected BB, and training seed 1')
+        strategies = [('Deterministic_DP', baseline['prices_DKK_per_kWh'], baseline_path, baseline)]
+        stochastic = [(path, data) for path, data in stochastic if path != baseline_path]
+    else:
+        dp_path = Path(output_dir) / 'DP' / 'cap_only.json'
+        dp = json.loads(dp_path.read_text(encoding='utf-8'))
+        prices = [row['dp_internal_price_DKK_per_kWh'] for row in sorted(dp['hourly'], key=lambda row: row['hour'])]
+        strategies = [('Deterministic_DP', prices, dp_path, None)]
     for path, data in stochastic:
         if not data.get('solution_available'):
             print(f'{path.stem}: no feasible incumbent; skipping evaluation')
@@ -2457,7 +2583,7 @@ def run_q3_postprocessing(
                         **attributes,
                         **metrics,
                         'reference_cost_DKK': reference[sid][cid],
-                        'gain_vs_R_DKK': gain,
+                        'gain_vs_I_DKK': gain,
                         'individual_rationality': gain >= -1e-5,
                     })
                     for t in range(n):
@@ -2509,6 +2635,12 @@ def run_q3_postprocessing(
                 'strategy': name,
                 'response_mode': method,
                 'expected_community_objective_DKK': cost,
+                'community_cost_CVaR95_DKK': float(np.mean(sorted(
+                    row['total_community_objective_DKK'] for row in scenario_rows
+                )[-5:])),
+                'manager_deficit_probability': float(sum(
+                    row['probability'] for row in scenario_rows if row['manager_surplus_DKK'] < -1e-5
+                )),
                 'saved_oos_cost_DKK': previous,
                 'difference_DKK': difference,
                 'expected_capacity_exceedance_kWh':
@@ -2531,6 +2663,7 @@ def run_q3_postprocessing(
         'scenario_identity': identity,
         'scenario_count': len(scenarios),
         'seed': 999,
+        'ir_benchmark': 'I',
         'response_mode': response_mode,
         'optimal_face_tolerance_DKK': optimal_face_tolerance_DKK,
         'price_source': price_sources,
@@ -2540,6 +2673,55 @@ def run_q3_postprocessing(
         },
     },
                                         indent=2, allow_nan=False) + '\n', encoding='utf-8')
+
+
+def run_q3_report_plots(output_dir, figure_dir):
+    """Rebuild the report figures from the common test sample."""
+    from src.plotting import plot_q3_member_losses, plot_q3_report_overview
+
+    root = Path(output_dir) / "Q3" / "postprocessing"
+    metadata = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for mode in ("both", "all")
+        if (path := root / f"evaluation_metadata_{mode}.json").is_file()
+    ]
+    report_cases = set(Q3_REPORT_CASES.values())
+    if not metadata or any(
+        (record.get("scenario_count"), record.get("seed"), record.get("ir_benchmark")) != (100, 999, "I")
+        or record.get("scenario_identity") != metadata[0].get("scenario_identity")
+        or not report_cases.issubset(record.get("prices_DKK_per_kWh", {}))
+        for record in metadata
+    ):
+        raise ValueError("Report figures require a joint replay of the four fits on 100 seed-999 test days against Model I")
+
+    def read_rows(case, mode, table):
+        path = root / Q3_REPORT_CASES[case] / mode / f"{table}_metrics.csv"
+        with path.open(encoding="utf-8", newline="") as stream:
+            return list(csv.DictReader(stream))
+
+    series = {}
+    common_weights = None
+    for case in Q3_REPORT_CASES:
+        for mode in ("optimistic", "independent"):
+            rows = read_rows(case, mode, "scenario")
+            weights = q3_scenario_weights(rows)
+            if common_weights is None:
+                common_weights = weights
+            if weights != common_weights or len(weights) != 100 or not np.allclose(list(weights.values()), .01):
+                raise ValueError(f"{case} / {mode} must use the same 100 equally weighted test days")
+            for field in ("total_community_objective_DKK", "congestion_penalty_DKK", "manager_surplus_DKK"):
+                if not np.all(np.isfinite([float(row[field]) for row in rows])):
+                    raise ValueError(f"{case} / {mode}: {field} contains nonfinite values")
+            series[case, mode] = rows
+
+    expected, scenario = (
+        q3_mean_member_losses(read_rows(case, "optimistic", "member"), common_weights)
+        for case in ("Risk-neutral", "Scenario-wise IR")
+    )
+    if expected.keys() != scenario.keys():
+        raise ValueError("Both IR cases must describe the same members")
+    plot_q3_report_overview(series, figure_dir)
+    plot_q3_member_losses(expected, scenario, figure_dir)
 
 
 def run_q3_saved_plots(output_dir, *, runs=None, plot_scope='postprocessing',
@@ -2553,6 +2735,11 @@ def run_q3_saved_plots(output_dir, *, runs=None, plot_scope='postprocessing',
 
     folder = Path(output_dir) / 'Q3' / 'postprocessing'
     figures = Path(output_dir) / 'Q3' / 'figures'
+    if plot_scope == 'report':
+        if runs:
+            raise ValueError('Report figures require the four named report fits')
+        run_q3_report_plots(output_dir, figures / 'report')
+        return
     if plot_scope not in ('postprocessing', 'fixed-price-responses', 'all'):
         raise ValueError(f'Unsupported Q3 plot scope: {plot_scope}')
     if plot_scope == 'fixed-price-responses' and runs:
@@ -2577,12 +2764,34 @@ def run_q3_saved_plots(output_dir, *, runs=None, plot_scope='postprocessing',
         return
 
     saved = _q3_saved_runs(output_dir, runs)
-    comparison = [{'strategy': path.stem, **data} for path, data in saved if data.get('solution_available')]
+    revised = [(path, data) for path, data in saved if data.get('soft_ir_mode')]
+    if revised and runs is None:
+        saved = revised
+    labels = {'Deterministic_DP': 'Deterministic'}
+    nominal = 'RN_expected_BB_soft_I_expected_N1_seed1'
+    comparison = []
+    for path, data in saved:
+        if not data.get('solution_available'):
+            continue
+        if data.get('soft_ir_mode'):
+            n = data['in_sample_count']
+            if path.stem == nominal:
+                label = 'Deterministic'
+            elif data.get('risk_weight', 0) > 0:
+                label = f"CVaR {data['risk_weight']:g}, N={n}"
+            elif data['soft_ir_mode'] == 'scenario':
+                label = f'Day-level IR, N={n}'
+            else:
+                label = f'Risk-neutral, N={n}'
+        else:
+            label = path.stem
+        labels[path.stem] = label
+        comparison.append({**data, 'strategy': label})
     if comparison:
         plot_q3_implementation_gap(comparison, figures)
     scenarios, hourly = {}, {}
     names = ['Deterministic_DP'] + [
-        path.stem for path, data in saved if data.get('solution_available')
+        path.stem for path, data in saved if data.get('solution_available') and path.stem != nominal
     ]
     for name in names:
         method_paths = [
@@ -2595,7 +2804,8 @@ def run_q3_saved_plots(output_dir, *, runs=None, plot_scope='postprocessing',
         for method, method_path in available:
             scenario_path = method_path / 'scenario_metrics.csv'
             hourly_path = method_path / 'hourly_metrics.csv'
-            label = f'{name} ({method})' if method else name
+            strategy = labels[name]
+            label = f'{strategy} ({method})' if method else strategy
             if not scenario_path.is_file() or not hourly_path.is_file():
                 print(
                     f'{label}: detailed postprocessing CSVs missing; '

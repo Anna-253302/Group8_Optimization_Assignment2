@@ -158,7 +158,8 @@ def plot_dp_contract_study(rows, output_dir):
         names={'PROVEN_INFEASIBLE':'Impossible','UNRESOLVED':'Unresolved',
                'OPTIMAL_CERTIFICATE':'Optimal','FEASIBLE_INCUMBENT':'Incumbent'}
         labels=[names[next(r['outcome'] for r in rows if r['cap_factor']==f and r['variant']=='BB_IR')] for f in factors]
-        table=statuses.table(cellText=[['Hard IR vs R',*labels]],
+        benchmark = next((r['ir_benchmark'] for r in rows if r.get('ir_benchmark')), 'R')
+        table=statuses.table(cellText=[[f'Hard IR vs {benchmark}',*labels]],
                              colLabels=['Cap factor f',*[f'{f:g}' for f in factors]],loc='center',cellLoc='center')
         table.auto_set_font_size(False);table.set_fontsize(8);table.scale(1,1.12)
         for cell in table.get_celld().values():cell.set_linewidth(.35);cell.set_edgecolor('#aaaaaa')
@@ -166,7 +167,7 @@ def plot_dp_contract_study(rows, output_dir):
 
 
 def plot_dp_member_comparison(analyses, output_dir):
-    """Daily gains against R, faceted by disutility class and ordered by asset type."""
+    """Daily gains against Model I by disutility class and asset type."""
     first=next(iter(analyses.values()))['members']
     ids={r['consumer_id'] for r in first};classes=sorted({r['slope_class'] for r in first})
     with plt.rc_context(REPORT_STYLE):
@@ -181,11 +182,11 @@ def plot_dp_member_comparison(analyses, output_dir):
                 own={r['consumer_id']:r for r in data['members']}
                 if set(own)!=ids:raise ValueError('Selected runs must contain the same members')
                 key=_dp_key(name)
-                ax.bar(x-.4+(j+.5)*width,[own[m['consumer_id']]['gain_vs_R_DKK'] for m in members],
+                ax.bar(x-.4+(j+.5)*width,[own[m['consumer_id']]['gain_vs_I_DKK'] for m in members],
                        width=width,color=DP_COLORS[key],label=DP_LABELS[key])
             ax.axhline(0,color='#444444',lw=.9);ax.grid(axis='y',alpha=.17);ax.set_axisbelow(True)
             ax.set_xticks(x,labels)
-            if ax in axes[:,0]:ax.set_ylabel('Gain vs R [DKK/day]')
+            if ax in axes[:,0]:ax.set_ylabel('Gain vs I [DKK/day]')
         for ax in list(axes.flat)[len(classes):]:ax.set_visible(False)
         _label_panels(list(axes.flat)[:len(classes)])
         fig.legend(*axes.flat[0].get_legend_handles_labels(),loc='upper center',ncol=len(analyses),frameon=False)
@@ -465,9 +466,10 @@ def plot_report_contract_sensitivity(rows, output_dir, dimension, base_value, th
     fig, axes = plt.subplots(nrows, 1, figsize=(6.5, 2.5 if nrows == 1 else 3.9),
                              sharex=True, squeeze=False)
     cost_ax = axes[0, 0]
+    line_styles = {"R": "--", "I": ":", "C": "-"}
     for kind, records in by_model.items():
         values = [r["parameter_value"] for r in records]
-        style = "--" if kind == "R" else "-"
+        style = line_styles[kind]
         cost_ax.plot(values, [r["total_objective_DKK"] for r in records],
                      color=colors[kind], linestyle=style, linewidth=2, label=f"Model {kind}")
         if nrows == 2:
@@ -501,7 +503,7 @@ def plot_report_contract_sensitivity(rows, output_dir, dimension, base_value, th
                      color="black", linestyle="-.", linewidth=1.3, label="Hourly cap")
         peak_ax.set_ylabel("Peak metered import [kW]")
         peak_ax.legend(loc="upper left", fontsize=8)
-    fig.tight_layout(rect=(0, bottom_margin, 1, 1))
+    fig.tight_layout(rect=(0, bottom_margin, 1, 1), h_pad=1.5)
     _save_report_figure(fig,output_dir,'report_contract_sensitivity')
 
 
@@ -931,6 +933,94 @@ def plot_q3_response_manager_surplus(evaluation_data, output_dir):
     )
 
 
+def plot_q3_report_overview(series, output_dir):
+    """Plot paired test-day costs, congestion charges and manager balances."""
+    from matplotlib.lines import Line2D
+
+    modes = ("optimistic", "independent")
+    labels = list(dict.fromkeys(label for label, _ in series))
+    ticks = np.arange(len(labels))
+    markers = dict(zip(modes, ("o", "s")))
+    offsets = dict(zip(modes, (-.16, .16)))
+    keys = [Line2D([], [], color=Q3_RESPONSE_COLORS[mode], marker=markers[mode],
+                   label=mode.capitalize()) for mode in modes]
+    with plt.rc_context(REPORT_STYLE):
+        fig, axes = plt.subplots(1, 2, sharey=True, figsize=(6.55, 2.45), layout="constrained")
+        for ax, field, xlabel in zip(
+            axes,
+            ("total_community_objective_DKK", "congestion_penalty_DKK"),
+            ("Community cost [DKK/day]", "Congestion charge [DKK/day]"),
+        ):
+            for mode in modes:
+                color = Q3_RESPONSE_COLORS[mode]
+                for position, label in enumerate(labels):
+                    values = [float(row[field]) for row in series[label, mode]]
+                    low, high = np.percentile(values, [5, 95])
+                    ax.hlines(position + offsets[mode], low, high, color=color, lw=1.5)
+                    ax.scatter(np.mean(values), position + offsets[mode], marker=markers[mode],
+                               color=color, s=22, zorder=3)
+            ax.set_xlabel(xlabel)
+            ax.grid(axis="x", alpha=.2)
+            ax.set_axisbelow(True)
+        axes[0].set_yticks(ticks, labels)
+        axes[0].invert_yaxis()
+        axes[1].set_xlim(left=0)
+        axes[0].legend(handles=keys, loc="upper left", bbox_to_anchor=(0, 1.22),
+                       ncol=2, frameon=False, borderaxespad=0)
+        _label_panels(axes)
+        _save_report_figure(fig, output_dir, "q3_main_cost_distribution")
+
+        fig, ax = plt.subplots(figsize=(6.55, 2.38), layout="constrained")
+        for mode in modes:
+            color = Q3_RESPONSE_COLORS[mode]
+            for position, label in enumerate(labels):
+                values = [float(row["manager_surplus_DKK"]) for row in series[label, mode]]
+                low, high = np.percentile(values, [5, 95])
+                ax.hlines(position + offsets[mode], low, high, color=color, lw=1.5)
+                ax.scatter(np.mean(values), position + offsets[mode], marker=markers[mode],
+                           color=color, s=24, zorder=3)
+        balance = ax.axvline(0, color="#555555", linestyle="--", lw=.9, label="Budget balance")
+        ax.set_yticks(ticks, labels)
+        ax.invert_yaxis()
+        ax.set_xlabel("Manager surplus [DKK/day]")
+        ax.grid(axis="x", alpha=.2)
+        ax.set_axisbelow(True)
+        ax.legend(handles=[*keys, balance], loc="upper left", bbox_to_anchor=(0, 1.20),
+                  ncol=3, frameon=False, borderaxespad=0)
+        _save_report_figure(fig, output_dir, "q3_manager_surplus")
+
+
+@_report_style
+def plot_q3_member_losses(expected_ir, scenario_ir, output_dir, *, tolerance=1e-5):
+    """Compare mean daily losses for members exposed under either price vector."""
+    if expected_ir.keys() != scenario_ir.keys():
+        raise ValueError("The two strategies must have the same members")
+    exposed = [member for member in expected_ir if max(expected_ir[member], scenario_ir[member]) > tolerance]
+    members = sorted(exposed, key=lambda member: (-max(expected_ir[member], scenario_ir[member]), member))
+
+    fig, ax = plt.subplots(figsize=(6.55, max(2.2, 1.0 + .26 * len(members))), layout="constrained")
+    positions = np.arange(len(members))
+    expected = [expected_ir[member] for member in members]
+    scenario = [scenario_ir[member] for member in members]
+    ax.hlines(positions, expected, scenario, color="#BBBBBB", linewidth=1.1)
+    ax.scatter(expected, positions, color="#666666", marker="o", s=25, zorder=3,
+               label="Expected IR")
+    ax.scatter(scenario, positions, color=DP_COLORS["soft_IR"], marker="D", s=27, zorder=3,
+               label="Scenario-wise IR")
+    ax.set_yticks(positions, members)
+    ax.invert_yaxis()
+    ax.set_xlim(left=-.12, right=max([1., *expected, *scenario]) * 1.09)
+    ax.set_xlabel("Mean positive loss against Model I [DKK/day]")
+    ax.grid(axis="x", alpha=.2)
+    ax.set_axisbelow(True)
+    if members:
+        ax.legend(loc="upper left", bbox_to_anchor=(0, 1.20), ncol=2, frameon=False, borderaxespad=0)
+    else:
+        ax.text(.5, .5, "All members have zero loss within tolerance", transform=ax.transAxes,
+                ha="center", va="center")
+    _save_report_figure(fig, output_dir, "q3_member_losses")
+
+
 @_report_style
 def plot_q3_implementation_gap(rows, output_dir):
     """Compare optimistic and independently evaluated expected costs [DKK/day]."""
@@ -1022,7 +1112,7 @@ def _q3_hourly_matrix(rows, field):
 @_report_style
 def plot_q3_import_profiles(hourly, output_dir):
     """Expected import and scenario 10th–90th percentile band [kW]."""
-    fig, ax = plt.subplots(figsize=(6.3, 3.3), layout='constrained')
+    fig, ax = plt.subplots(figsize=(6.3, 4.2), layout='constrained')
     reference_hours = reference_cap = None
     for label, rows in hourly.items():
         hours, imports, weights = _q3_hourly_matrix(rows, 'community_import_kW')
@@ -1042,7 +1132,8 @@ def plot_q3_import_profiles(hourly, output_dir):
         raise ValueError('No hourly metrics available')
     ax.plot(reference_hours, reference_cap, '--', color='#555555', label='DSO cap')
     ax.set(xlabel='Hour', ylabel='Community import [kW]')
-    ax.grid(axis='y', alpha=.17); ax.legend(ncol=2)
+    ax.grid(axis='y', alpha=.17)
+    ax.legend(loc='upper center', bbox_to_anchor=(.5, -.18), ncol=2)
     _save_report_figure(fig, output_dir, 'q3_import_profiles')
 
 
