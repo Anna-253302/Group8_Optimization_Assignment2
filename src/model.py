@@ -108,6 +108,7 @@ def add_consumer_constraints(
     *,
     terminal_soc: str = "cyclic",
     prefix: str = "",
+    explicit_load_bounds: bool = True,
 ) -> ConsumerBlock:
     """Add one member's Assignment 1 LP constraints to an EXISTING model.
 
@@ -132,15 +133,22 @@ def add_consumer_constraints(
     name = f'{prefix}{member.consumer_id}'
     v: dict[str, Any] = {}
     c: dict[str, Any] = {}
-    v['load'] = model.addVars(T, lb=0, name=f'{name}_load')
+    if explicit_load_bounds:
+        v['load'] = model.addVars(T, lb=0, name=f'{name}_load')
+    else:
+        v['load'] = model.addVars(
+            T, lb={t: max(0.0, float(member.load_lower_kWh[t])) for t in T},
+            ub={t: float(member.load_upper_kWh[t]) for t in T}, name=f'{name}_load',
+        )
     v['pv'] = model.addVars(T, lb=0, name=f'{name}_pv')
     v['deviation'] = model.addVars(T, lb=0, name=f'{name}_deviation')
-    c['load_lower'] = model.addConstrs(
-        (v['load'][t] >= float(member.load_lower_kWh[t]) for t in T),
-        name=f'{name}_load_lower')
-    c['load_upper'] = model.addConstrs(
-        (v['load'][t] <= float(member.load_upper_kWh[t]) for t in T),
-        name=f'{name}_load_upper')
+    if explicit_load_bounds:
+        c['load_lower'] = model.addConstrs(
+            (v['load'][t] >= float(member.load_lower_kWh[t]) for t in T),
+            name=f'{name}_load_lower')
+        c['load_upper'] = model.addConstrs(
+            (v['load'][t] <= float(member.load_upper_kWh[t]) for t in T),
+            name=f'{name}_load_upper')
     c['daily_energy'] = model.addConstr(
         gp.quicksum(v['load'][t] for t in T) >= member.min_daily_energy_kWh,
         name=f'{name}_daily_energy')
@@ -185,7 +193,8 @@ def add_consumer_constraints(
     return ConsumerBlock(member, v, c, physical_cost, disutility_cost, net_exchange)
 
 
-def add_consumer_kkt(model, block, prices, prefix):
+def add_consumer_kkt(model, block, prices, prefix, *, reduce_kkt=False,
+                     start_dual_transfers=None):
     """Enforce optimality of one continuous consumer LP at given hourly prices.
 
     Only the block's variables/rows enter the follower; shared community rows
@@ -208,12 +217,47 @@ def add_consumer_kkt(model, block, prices, prefix):
     variables = {var.index: var for var in leaves(block.variables)}
     if any(var.VType != GRB.CONTINUOUS for var in variables.values()):
         raise ValueError('Consumer KKT requires continuous follower variables')
-    stationarity = {index: gp.LinExpr() for index in variables}
+    fixed_zero = set()
+    omitted_rows = set()
+    implied_lbs = set()
+
+    def omit_lower_bound(var, *transfers):
+        implied_lbs.add(var.index)
+        if start_dual_transfers is not None:
+            start_dual_transfers[f'{prefix}{var.VarName}_lb_dual'] = tuple(
+                (f'{prefix}{row.ConstrName}', fraction) for row, fraction in transfers
+            )
+
+    if reduce_kkt:
+        v, c = block.variables, block.constraints
+        for t in range(block.member.n_hours):
+            load = v['load'][t]
+            floor = c['load_lower'][t]
+            if -GRB.INFINITY < load.LB <= floor.RHS:
+                omit_lower_bound(load, (floor, 1.0))
+
+            deviation = v['deviation'][t]
+            if -GRB.INFINITY < deviation.LB <= 0.0:
+                # The two normalized deviation rows average to -deviation <= 0.
+                omit_lower_bound(deviation, (c['deviation_positive'][t], 0.5),
+                                 (c['deviation_negative'][t], 0.5))
+
+            pv = v['pv'][t]
+            availability = c['pv_available'][t]
+            if pv.LB == 0.0 and availability.RHS == 0.0:
+                # Substitute PV = 0 in the KKT system. Keep the primal column
+                # and its fixing constraints for dispatch and meter accounting.
+                fixed_zero.add(pv.index)
+                omitted_rows.add(availability.index)
+
+    stationarity = {index: gp.LinExpr() for index in variables if index not in fixed_zero}
 
     def add_gradient(expression, multiplier=1.0):
         expression = gp.LinExpr(expression)
         for j in range(expression.size()):
             index = expression.getVar(j).index
+            if index in fixed_zero:
+                continue
             if index not in stationarity:
                 raise ValueError('Follower expression references a variable outside its block')
             stationarity[index] += expression.getCoeff(j) * multiplier
@@ -240,6 +284,8 @@ def add_consumer_kkt(model, block, prices, prefix):
         dual_objective -= rhs * dual
 
     for constraint in leaves(block.constraints):
+        if constraint.index in omitted_rows:
+            continue
         row = model.getRow(constraint)
         rhs = float(constraint.RHS)
         name = f'{prefix}{constraint.ConstrName}'
@@ -255,9 +301,10 @@ def add_consumer_kkt(model, block, prices, prefix):
             raise ValueError(f'Unsupported follower constraint sense: {constraint.Sense}')
 
     # Bounds assigned via addVars are not explicit rows in block.constraints.
-    # Include even zero lower bounds and both endpoints of every SoC variable.
     for var in variables.values():
-        if var.LB > -GRB.INFINITY:
+        if var.index in fixed_zero:
+            continue
+        if var.index not in implied_lbs and var.LB > -GRB.INFINITY:
             add_inequality(-gp.LinExpr(var), -float(var.LB),
                            f'{prefix}{var.VarName}_lb')
         if var.UB < GRB.INFINITY:
@@ -607,6 +654,35 @@ def solve_fixed_price_member(
     )
 
 
+def _add_exact_community_meter(
+    model: gp.Model,
+    grid_import: gp.Var,
+    grid_export: gp.Var,
+    exceedance: gp.Var,
+    capacity_limit: float,
+    cap_exceeded: gp.Var,
+    *,
+    zero_exceedance_name: str,
+    exact_exceedance_name: str,
+    lower_bound_name: str | None = None,
+) -> None:
+    """Enforce one-hour net metering and actual cap excess.
+
+    The pricing models build the exceedance lower bound earlier, with the
+    contract. Fixed-price replay supplies its name to add it here.
+    """
+    model.addSOS(GRB.SOS_TYPE1, [grid_import, grid_export])
+    excess = grid_import - float(capacity_limit)
+    if lower_bound_name is not None:
+        model.addConstr(exceedance >= excess, name=lower_bound_name)
+    model.addGenConstrIndicator(
+        cap_exceeded, 0, exceedance == 0, name=zero_exceedance_name
+    )
+    model.addGenConstrIndicator(
+        cap_exceeded, 1, exceedance == excess, name=exact_exceedance_name
+    )
+
+
 def solve_fixed_price_community_response(
     community: CommunityData,
     prices: np.ndarray,
@@ -669,7 +745,7 @@ def solve_fixed_price_community_response(
     try:
         blocks = {
             member.consumer_id: add_consumer_constraints(
-                model, member, terminal_soc=terminal_soc
+                model, member, terminal_soc=terminal_soc, explicit_load_bounds=False
             )
             for member in community.members
         }
@@ -736,19 +812,12 @@ def solve_fixed_price_community_response(
                 community_import[t] - community_export[t] == aggregate_net[t],
                 name=f"community_meter_balance[{t}]",
             )
-            model.addSOS(GRB.SOS_TYPE1, [community_import[t], community_export[t]])
-            model.addConstr(
-                exceedance[t] >= community_import[t] - float(capacity[t]),
-                name=f"community_capacity_exceedance[{t}]",
-            )
-            model.addGenConstrIndicator(
-                exceeded[t], 0, exceedance[t] == 0,
-                name=f"zero_exceedance[{t}]",
-            )
-            model.addGenConstrIndicator(
-                exceeded[t], 1,
-                exceedance[t] == community_import[t] - float(capacity[t]),
-                name=f"exact_exceedance[{t}]",
+            _add_exact_community_meter(
+                model, community_import[t], community_export[t], exceedance[t],
+                capacity[t], exceeded[t],
+                zero_exceedance_name=f"zero_exceedance[{t}]",
+                exact_exceedance_name=f"exact_exceedance[{t}]",
+                lower_bound_name=f"community_capacity_exceedance[{t}]",
             )
 
         procurement = gp.quicksum(
@@ -950,7 +1019,7 @@ class CommunityModel:
     def __init__(self, community: CommunityData, model_type: Literal['R', 'I', 'C', 'DP'] = 'R',
                  terminal_soc: str = 'cyclic', verbose: bool = False, *, budget_balance: bool = False,
                  individual_rationality: bool = False, reference_costs_DKK: dict[str, float] | None = None,
-                 price_bound_extension: float = 0.0):
+                 price_bound_extension: float = 0.0, reduce_kkt: bool = False):
         self.price_bound_extension = float(price_bound_extension)
         if not np.isfinite(self.price_bound_extension):
             raise ValueError('Price bound extension must be finite')
@@ -962,6 +1031,7 @@ class CommunityModel:
         self.config = get_model_configuration(community, model_type, budget_balance=budget_balance,
                                               individual_rationality=individual_rationality)
         self.reference_costs_DKK = reference_costs_DKK
+        self.reduce_kkt = reduce_kkt
         self.terminal_soc = terminal_soc
         self.model = gp.Model(f'Community_{model_type}')
         self.model.Params.OutputFlag = int(verbose)
@@ -1096,7 +1166,7 @@ class CommunityModel:
         """Require optimal consumer responses, with optimistic tie breaking."""
         for cid, block in self.blocks.items():
             self.follower_dual_objectives[cid] = add_consumer_kkt(
-                self.model, block, self.internal_prices, prefix=f'kkt_{cid}_')
+                self.model, block, self.internal_prices, prefix=f'kkt_{cid}_', reduce_kkt=self.reduce_kkt)
 
     def _build_objective(self):
         T, beta = self.T, self.config.tariff_discount
@@ -1128,15 +1198,14 @@ class CommunityModel:
         """For BB only, exclude simultaneous trade and inflated DSO penalties."""
         m = self.model
         active = m.addVars(self.T, vtype=GRB.BINARY, name='bb_cap_exceeded')
+        cap = self.community.contract.capacity_limit_kW
         for t in self.T:
-            m.addSOS(GRB.SOS_TYPE1, [self.community_import[t], self.community_export[t]])
-            m.addGenConstrIndicator(active[t], 0, self.exceedance[t] == 0,
-                                    name=f'bb_zero_exceedance[{t}]')
-            m.addGenConstrIndicator(
-                active[t], 1,
-                self.exceedance[t] == self.community_import[t]
-                - float(self.community.contract.capacity_limit_kW[t]),
-                name=f'bb_exact_exceedance[{t}]')
+            _add_exact_community_meter(
+                m, self.community_import[t], self.community_export[t], self.exceedance[t],
+                cap[t], active[t],
+                zero_exceedance_name=f'bb_zero_exceedance[{t}]',
+                exact_exceedance_name=f'bb_exact_exceedance[{t}]',
+            )
 
     def _build_budget_balance(self):
         """Enforce zero manager surplus using linear follower-duality payments."""
@@ -1147,15 +1216,15 @@ class CommunityModel:
         self.model.addConstr(payments == external, name='budget_balance')
 
     def _build_individual_rationality(self):
-        """Bound each follower's optimal total cost by its fixed Model R cost."""
+        """Bound each follower's optimal total cost by its Model I cost."""
         if self.reference_costs_DKK is None:
-            raise ValueError('Individual Rationality requires Model R reference costs')
+            raise ValueError('Individual Rationality requires Model I costs')
         if set(self.reference_costs_DKK) != set(self.blocks):
             raise ValueError('Reference costs must match all community members')
         for cid in self.blocks:
             reference_cost = float(self.reference_costs_DKK[cid])
             if not np.isfinite(reference_cost):
-                raise ValueError(f'Invalid Model R reference cost for {cid}')
+                raise ValueError(f'Invalid Model I cost for {cid}')
             self.model.addConstr(self.follower_dual_objectives[cid] <= reference_cost,
                                  name=f'individual_rationality_{cid}')
 
@@ -1356,6 +1425,51 @@ def reference_exceedance_range(community, *, tolerance=1e-7):
 
 
 
+def solve_ir_priorities(model, slacks, cost, time_limit):
+    """Minimize shortfall, then cost under the best shortfall ceiling found."""
+    names = {GRB.OPTIMAL: "OPTIMAL", GRB.TIME_LIMIT: "TIME_LIMIT",
+             GRB.INFEASIBLE: "INFEASIBLE", GRB.INTERRUPTED: "INTERRUPTED"}
+
+    def finite(value):
+        return float(value) if np.isfinite(value) else None
+
+    def record():
+        return dict(status=names.get(model.Status, str(model.Status)), solver_status=int(model.Status),
+                    solutions=int(model.SolCount), runtime_seconds=float(model.Runtime),
+                    best_bound_DKK=finite(model.ObjBound),
+                    incumbent_DKK=finite(model.ObjVal) if model.SolCount else None,
+                    mip_gap=finite(model.MIPGap) if model.SolCount else None)
+
+    total_slack = gp.quicksum(slacks.values())
+    cost_gap = model.Params.MIPGap
+    cost_absolute_gap = model.Params.MIPGapAbs
+    model.Params.TimeLimit = time_limit
+    model.Params.MIPGap = 0
+    model.Params.MIPGapAbs = 1e-6
+    model.setObjective(total_slack, GRB.MINIMIZE)
+    model.optimize()
+    primary = record()
+    certified = (primary["incumbent_DKK"] is not None
+                 and primary["incumbent_DKK"] - max(0.0, primary["best_bound_DKK"] or 0.0) <= 1e-6)
+    phases = dict(shortfall=primary, cost=None, minimum_shortfall_certified=bool(certified),
+                  shortfall_ceiling_DKK=None)
+    if not model.SolCount:
+        return phases
+
+    ceiling = max(0.0, primary["incumbent_DKK"]) + 1e-6
+    variables = model.getVars()
+    start = model.getAttr("X", variables)
+    model.addConstr(total_slack <= ceiling, name="minimum_shortfall_ceiling")
+    model.update()
+    model.setAttr("Start", variables, start)
+    model.setObjective(cost, GRB.MINIMIZE)
+    model.Params.MIPGap = cost_gap
+    model.Params.MIPGapAbs = cost_absolute_gap
+    model.optimize()
+    phases.update(cost=record(), shortfall_ceiling_DKK=ceiling)
+    return phases
+
+
 class StochasticPricingModel:
     """Risk-neutral and CVaR-averse two-stage dynamic pricing with optional joint daily chance constraints on community imports."""
 
@@ -1364,9 +1478,13 @@ class StochasticPricingModel:
         cvar_alpha=0.95,
         chance_epsilon=None,
         time_limit=300,
+        reduce_kkt=False,
+        soft_ir=None,
     ):
         self.community = community
         self.scenarios = list(scenarios)
+        self.reduce_kkt = reduce_kkt
+        self.kkt_start_dual_transfers = {}
 
         # CVaR parameters
         self.risk_weight = float(risk_weight)
@@ -1398,9 +1516,15 @@ class StochasticPricingModel:
         self.expected_budget_balance = expected_budget_balance
         self.expected_individual_rationality = expected_individual_rationality
         self.reference_costs_DKK = reference_costs_DKK
+        self.soft_ir = soft_ir
+        self.ir_slacks = None
 
-        if expected_individual_rationality and reference_costs_DKK is None:
-            raise ValueError("Expected IR requires reference costs")
+        if soft_ir not in (None, "expected", "scenario"):
+            raise ValueError("Soft IR must be expected or scenario-wise")
+        if soft_ir and (expected_individual_rationality or not expected_budget_balance):
+            raise ValueError("Soft IR requires expected budget balance and replaces hard IR")
+        if (expected_individual_rationality or soft_ir) and reference_costs_DKK is None:
+            raise ValueError("Individual rationality requires Model I costs")
 
         if not self.scenarios:
             raise ValueError("At least one scenario is required")
@@ -1507,7 +1631,9 @@ class StochasticPricingModel:
 
                 self.follower_cost[s, cid] = add_consumer_kkt(
                     m, block, self.prices,
-                    prefix=f"kkt_s{s}_{cid}_"
+                    prefix=f"kkt_s{s}_{cid}_",
+                    reduce_kkt=self.reduce_kkt,
+                    start_dual_transfers=self.kkt_start_dual_transfers,
                 )
 
             # Scenario-specific community meter
@@ -1579,26 +1705,11 @@ class StochasticPricingModel:
                 )
 
                 for t in T:
-                    imp = self.imports[s][t]
-                    exp = self.exports[s][t]
-                    exceed = self.exceedance[s][t]
-
-                    # No simultaneous import and export
-                    m.addSOS(
-                        GRB.SOS_TYPE1, [imp, exp]
-                    )
-
-                    # Exact cap exceedance
-                    m.addGenConstrIndicator(
-                        active[t], 0,
-                        exceed == 0,
-                        name=f"bb_no_exceed_s{s}_t{t}"
-                    )
-
-                    m.addGenConstrIndicator(
-                        active[t], 1,
-                        exceed == imp - float(cap[t]),
-                        name=f"bb_exceed_s{s}_t{t}"
+                    _add_exact_community_meter(
+                        m, self.imports[s][t], self.exports[s][t], self.exceedance[s][t],
+                        cap[t], active[t],
+                        zero_exceedance_name=f"bb_no_exceed_s{s}_t{t}",
+                        exact_exceedance_name=f"bb_exceed_s{s}_t{t}",
                     )
 
             # Expected manager surplus
@@ -1616,33 +1727,22 @@ class StochasticPricingModel:
             )
 
 
-        # Expected Individual Rationality
-        if self.expected_individual_rationality:
-
+        if self.soft_ir:
+            self.ir_slacks = m.addVars(community.member_ids, lb=0, name="ir_slack")
+        if self.expected_individual_rationality or self.soft_ir:
             for cid in community.member_ids:
-
-                # Expected individual cost under internal prices
-                expected_dp_cost = gp.quicksum(
-                    float(scenario["probability"])
-                    * self.follower_cost[scenario["id"], cid]
+                margins = {
+                    scenario["id"]: self.follower_cost[scenario["id"], cid]
+                    - self.reference_costs_DKK[scenario["id"]][cid]
                     for scenario in self.scenarios
-                )
-
-                # Expected reference cost without community contract
-                expected_r_cost = sum(
-                    float(scenario["probability"])
-                    * float(
-                        self.reference_costs_DKK[
-                            scenario["id"]
-                        ][cid]
-                    )
-                    for scenario in self.scenarios
-                )
-
-                m.addConstr(
-                    expected_dp_cost <= expected_r_cost,
-                    name=f"expected_ir_{cid}"
-                )
+                }
+                slack = self.ir_slacks[cid] if self.soft_ir else 0
+                if self.soft_ir == "scenario":
+                    for sid, margin in margins.items():
+                        m.addConstr(margin <= slack, name=f"scenario_ir_{sid}_{cid}")
+                else:
+                    expected = gp.quicksum(s["probability"] * margins[s["id"]] for s in self.scenarios)
+                    m.addConstr(expected <= slack, name=f"expected_ir_{cid}")
 
 
         # Minimize expected community costs
@@ -1704,18 +1804,30 @@ class StochasticPricingModel:
             objective,
             GRB.MINIMIZE
         )
+        self.cost_objective = objective
 
         return self
 
 
     def solve(self):
-        self.model.optimize()
+        phases = None
+        if self.soft_ir:
+            phases = solve_ir_priorities(self.model, self.ir_slacks, self.cost_objective, self.time_limit)
+        else:
+            self.model.optimize()
 
         solver_status = int(self.model.Status)
-        runtime_seconds = float(self.model.Runtime)
+        runtime_seconds = (sum(p["runtime_seconds"] for p in (phases["shortfall"], phases["cost"]) if p)
+                           if phases else float(self.model.Runtime))
+        bound = float(self.model.ObjBound) if phases is None or phases["cost"] else None
+        meta = dict(
+            priority_results=phases, soft_ir_mode=self.soft_ir,
+            best_bound_DKK=bound if bound is not None and np.isfinite(bound) else None,
+        )
 
         if self.model.SolCount == 0:
             return {
+                **meta,
                 "has_solution": False,
                 "prices": None,
                 "expected_cost_DKK": None,
@@ -1771,6 +1883,11 @@ class StochasticPricingModel:
             )
 
         return {
+            **meta,
+            "ir_slacks_DKK": (
+                {cid: float(self.ir_slacks[cid].X) for cid in self.community.member_ids}
+                if self.soft_ir else None
+            ),
             "has_solution": True,
             "prices": np.array(
                 [self.prices[t].X for t in self.T]

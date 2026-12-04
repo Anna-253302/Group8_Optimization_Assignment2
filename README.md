@@ -1,8 +1,8 @@
 # 46750 - Assignment 2: An Energy Community as a Flexibility Provider
 
 Group 8's implementation of **Assignment 2** of *46750 - Optimization in Modern Power Systems* (DTU).
-Q1 implements R, I and C with reproducible settlement and contract studies.
-The existing data loader and Question 3 scenario-generation module are retained.
+Q1 implements R, I and C with settlement and contract studies. Q2 studies
+deterministic dynamic pricing, and Q3 compares pricing under uncertain preferences.
 The assignment text (*Assignment 2 - Instructions* in DTU Learn) is the reference for the questions; this
 README documents the data and the code conventions.
 
@@ -55,6 +55,27 @@ python main.py --model none --members  # inspect member inputs without solving
 python main.py --model none --demo     # inspect the Question 3 scenario demonstration
 ```
 
+### Report workflows
+
+Run the commands from the repository root.
+
+| Workflow | Command | Output |
+|---|---|---|
+| Q1 base case and settlement | `python main.py --day d1 --settlement` | `results/base/d1/` |
+| Q1 contract sensitivity | `python main.py --day d1 --sensitivity both` | `results/base/d1/sensitivity/` |
+| Q2 cap-only pricing | `python main.py --day d1 --model DP` | `results/base/d1/DP/` |
+| Q2 report tables and figures | `python reproduction/q2_review.py --results-zip '/path/to/Q3(2).zip'` | `results/base/d1/DP/report_fixed_dispatch/` |
+| Q3 risk-neutral five-scenario fit | `python main.py --day d1 --q3-optimize --q3-soft-ir expected --q3-scenario-count 5 --q3-seed 1` | `results/base/d1/Q3/stochastic/` |
+| Q3 common test-day evaluation | `python main.py --day d1 --q3-postprocess --q3-response-mode both` | `results/base/d1/Q3/postprocessing/` |
+| Q3 report figures from saved test-day outcomes | `python main.py --day d1 --q3-plots --q3-plot-scope report` | `results/base/d1/Q3/figures/report/` |
+| Model, accounting and workflow checks | `python -m pytest -q` | Test summary |
+
+For the Q3 report figures, use the saved evaluations of the matched nominal,
+risk-neutral, moderate CVaR and scenario-wise IR prices. The plot command
+checks the common test sample and computes member losses against Model I.
+Experiment settings and run selection live in the driver. Metrics live in
+`src/analysis.py`, and the figures live in `src/plotting.py`.
+
 ### 1.4 Question 1: internal settlement and individual rationality
 
 Run the base-case dispatch and settlement with both member benchmarks:
@@ -105,7 +126,7 @@ claiming uniqueness. Q2 uses the member benchmarks and studies price design.
 Run the accounting checks without solving the full community:
 
 ```bash
-python -m unittest discover -s tests -v
+python -m pytest -q
 ```
 
 ### 1.5 Question 1: contract sensitivity
@@ -278,11 +299,10 @@ python main.py --model DP --day d1 --budget-balance --individual-rationality
 ```
 
 IR requires each member's total DP bill (internal payment plus PV cost and
-disutility) to be no greater than its optimal Model R cost: R is the outside
-option without a contract. The runner solves R/I/C once before DP and passes
-the fixed R member costs into 16 linear inequalities on the existing follower
+disutility) to be no greater than its Model I cost under the same individual
+contracts. The runner solves R/I/C before DP and passes the Model I member costs into 16 linear inequalities on the existing follower
 dual objectives. IR requires BB; neither KKT, the objective nor price bounds
-change. Analysis independently checks actual member bills against R within
+change. Analysis independently checks actual member bills against I within
 `1e-5` DKK and retains all BB checks. This variant writes only
 `results/<community>/<day>/DP/budget_balance_ir.json`, preserving the other
 variants. A proven infeasible result is distinguished from a time limit without
@@ -295,17 +315,16 @@ To diagnose the unresolved BB+IR case, run the two-stage warm-start experiment:
 python main.py --model DP --day d1 --budget-balance --individual-rationality --ir-slack-check --bb-warm-start
 ```
 
-Stage 1 solves BB without IR, with the normal community-cost objective and a
-300-second limit. It validates actual payments against the external bill,
-follower dual bills, metered imports/exports and exact cap exceedance. Stage 2
-uses the **same model**, adds one nonnegative IR slack per member and minimizes
-their sum for up to another 300 seconds. All Stage 1 primal, dual and binary
-values are supplied as a complete MIP start; variables remain free to change.
-If Stage 1 finds no incumbent, the diagnosis remains unresolved and Stage 2
-is not run. No tariff, cap, battery or price-bound assumption is changed.
+The optional BB start establishes a feasible balanced price and dispatch.
+The first optimization priority then minimizes the sum of nonnegative Model I
+shortfalls. The second minimizes community cost under the best shortfall
+ceiling found plus 1e-6 DKK. Each priority uses `--dp-time-limit` seconds.
+If the first priority finds no feasible incumbent, it records the status
+and the second priority is skipped. If the shortfall bound does not certify
+the incumbent, the second result is conditional on the best shortfall found.
 
 Files are saved under
-`results/<community>/<day>/DP/diagnostics/bb_ir_delta_0/`:
+`results/<community>/<day>/DP/diagnostics/bb_ir_I_delta_0/`:
 
 | File | Purpose |
 |---|---|
@@ -315,7 +334,7 @@ Files are saved under
 | `diagnosis.json` | BB seed, solver status/bound/gap, actual community cost, member violations/slacks and accounting checks |
 
 Keep the base-case bounds first (`delta=0`). A later
-`--price-bound-extension 0.5` run is saved separately as `bb_ir_delta_0p5`.
+`--price-bound-extension 0.5` run is saved separately as `bb_ir_I_delta_0p5`.
 Repeated runs at the same delta reuse the same filenames (Gurobi may append
 to existing logs); retain the preceding run separately if it is needed.
 
@@ -324,7 +343,7 @@ BB+IR feasibility. A certified positive lower bound on total slack rules out
 exact zero slack under the chosen assumptions. A positive-slack incumbent
 with a zero lower bound leaves feasibility unresolved. Excess slack in an
 early incumbent is allowed: actual IR violations must be covered by the
-slacks, but the slacks need not already be minimal. The run uses R as the
+slacks, but the slacks need not already be minimal. The run uses Model I as the
 outside option and does not introduce individual compensation transfers.
 
 Analysis checks hourly power balance, nonnegative meter flows, actual positive-part
@@ -334,26 +353,29 @@ the manager accounting identity and C's lower-bound cost. Checks use absolute
 failed validations raise errors. JSON excludes NaN/Infinity; an unavailable MIP
 gap is `null`. Unit tests exercise transfers, diagnostic gains, validation failures,
 early-termination reporting and exports. Run them with
-`python -m unittest discover -s tests -v`, and run the Q1 regression with
+`python -m pytest -q`, and run the Q1 regression with
 `python main.py --model all --day d1 --settlement`.
 
 ### 1.7 Question 3: Fixed-Price Evaluation Under Preference Uncertainty
 
-After generating the deterministic Q2 Cap Only prices, evaluate member responses
-to those same prices under uncertain reference-load profiles:
+The report's fixed-price diagnostic uses the Model C supporting prices
+from the Q2 report workflow. Replay the nominal case and 100 draws with
+seed 2026, then generate the diagnostic figures:
 
 ```bash
-python main.py --model DP --day d1
-python main.py --q3-evaluate --day d1 --q3-scenario-count 1 --q3-seed 1 --q3-response-mode all
-python main.py --q3-evaluate --day d1 --q3-scenario-count 5 --q3-seed 1 --q3-response-mode all
-python main.py --q3-evaluate --day d1 --q3-scenario-count 100 --q3-seed 1 --q3-response-mode all
+python reproduction/q2_review.py --results-zip '/path/to/Q3(2).zip'
+python main.py --q3-evaluate --day d1 --q3-price-file results/base/d1/DP/report_fixed_dispatch/cap_only.json --q3-scenario-count 100 --q3-seed 2026 --q3-response-mode both
+python main.py --q3-plots --q3-plot-scope fixed-price-responses --day d1 --q3-scenario-count 100 --q3-seed 2026
 ```
 
-The evaluation commands read saved DP prices; they do not solve DP again.
+The evaluation writes both the nominal and uncertain results. Omit
+`--q3-price-file` to use the usual `results/base/d1/DP/cap_only.json`
+from a standalone DP solve.
 `--q3-response-mode` accepts `independent`, `optimistic`, `pessimistic`, `both`,
 or `all`. `both` preserves its original meaning (independent plus optimistic);
 `all` evaluates all three methods using identical prices and scenario
-realizations.
+realizations and requires the unrestricted licence for the full-size
+pessimistic problem. The plotting command accepts either `both` or `all`.
 One scenario intentionally means the unperturbed nominal case (`theta = 1`),
 while larger counts generate equiprobable joint preference scenarios. Only the
 reference profile is uncertain; the disutility coefficient remains at baseline.
@@ -387,14 +409,83 @@ Evaluate saved deterministic and stochastic price vectors on the common
 100-scenario out-of-sample set without rerunning the pricing models:
 
 ```bash
-python main.py --q3-postprocess --day d1 --q3-response-mode all
+python main.py --q3-postprocess --day d1 --q3-response-mode both
 ```
 
 Postprocessing writes distinct method subdirectories under
-`results/<community>/<day>/Q3/postprocessing/`; IR outcomes continue to use
-the existing scenario-specific Model R benchmark. These are fixed-price
-out-of-sample evaluations, not reproductions of stochastic in-sample objectives
-that include cross-scenario financial or risk constraints.
+`results/<community>/<day>/Q3/postprocessing/`. IR is assessed against
+Model I, with nominal individual cap shares fixed under realized preferences.
+The optimistic and independent evaluations share the same 100 unseen draws
+(seed 999). Pessimistic response is available for additional sensitivity.
+
+#### Financially matched Q3 study
+
+The report uses the fitted prices in the saved `Q3(2).zip` results
+archive. Its SHA-256 is
+`1e0f451bf9c722d20084e19b271f8c364b8e64916aa0685df689b54fc05bc9c6`.
+Run the following from the repository root to verify the archived results
+and reproduce the three matched-comparison figures from the saved replays.
+
+```bash
+archive='/path/to/Q3(2).zip'
+out='results/base/d1/Q3/report_audit'
+mkdir -p "$out"
+python reproduction/q3_financial_audit.py --repository . --results-zip "$archive" \
+  --output "$out/audit.json" --tables-directory "$out" --figure-directory "$out/figures"
+python reproduction/q3_training_replay.py --repository . --results-zip "$archive" \
+  --output "$out/training_replay.json"
+```
+
+| Output | Report use |
+| --- | --- |
+| `solver_priorities.csv` | Incumbents, bounds, gaps and logged warnings for both priorities |
+| `fitted_performance.csv` | Cost and congestion on the fitted schedules for each training sample |
+| `member_ir_frequencies.csv` | Per-member loss frequency against Model I on the 100 common test days |
+| `common_ceiling_saved_candidates.csv` | Three saved five-scenario incumbents evaluated under each CVaR weight at the same feasible participation ceiling |
+| `training_replay.json` | Fixed-price optimistic and independent replay on the five common training draws |
+| `figures/` | Cost and congestion comparison, manager surplus, and member losses |
+
+The audit compares each logged incumbent and bound to the fitted record. It
+also checks each saved solution hash and both replay modes against regenerated
+seed-999 reference profiles and Model I benchmarks. The common-ceiling output
+re-scores the saved incumbents. Section 1.7 reproduces the separate seed-2026
+diagnostic from the Q2 report price export.
+
+To solve the fitted models again, use the commands below with an unrestricted
+Gurobi license. The archived time-limited incumbents can differ from a fresh
+solve. Use matched `.sol` or `.mst` checkpoints with `--q3-start` when available.
+
+```bash
+common=(--day d1 --q3-optimize --q3-seed 1 --q3-time-limit 300)
+for n in 1 3 5 10; do
+  python main.py "${common[@]}" --q3-soft-ir expected --q3-scenario-count "$n"
+done
+for weight in 0.5 1; do
+  python main.py "${common[@]}" --q3-soft-ir expected --q3-scenario-count 5 \
+    --q3-risk-weight "$weight" --q3-cvar-alpha 0.7
+done
+python main.py "${common[@]}" --q3-soft-ir scenario --q3-scenario-count 5
+python main.py --day d1 --q3-postprocess --q3-response-mode both
+python main.py --day d1 --q3-plots --q3-plot-scope report
+```
+
+The two priorities are total shortfall and system cost. Expected IR uses one
+slack per household for its mean Model I cost difference. Scenario-wise IR
+uses one slack per household that covers every training-day difference.
+CVaR adds a weighted tail cost of total community cost at the second priority.
+All cases retain the priced feeder cap and use the exact reduced follower KKT
+formulation. The Q3 time limit is per optimization priority. Successful runs
+save their prices, slack and bound at each priority, and solver status in
+`Q3/stochastic/`. Use the bound to distinguish a certified minimum shortfall
+from an incumbent ceiling and list the cost gap separately.
+
+An existing expected-BB solution can be loaded with `--q3-start PATH.sol`
+or `PATH.mst` and its matching JSON. The loader checks the training inputs and
+file hash and initializes the Model I slacks. It can reuse a BB-only start for
+CVaR and the scenario-wise variant. When revised fits are present,
+postprocessing uses the nominal Model I soft-IR fit as its deterministic
+baseline. Held-out manager deficits, IR outcomes and feeder exceedance are
+measured on the realized schedules.
 
 Generate the reusable fixed-price response figures from existing exports only
 (no optimization or postprocessing run):
@@ -728,7 +819,7 @@ The C objective is a lower bound, so a supported C schedule certifies the
 cap-only optimum without a redundant MILP. These are constructive certificates,
 not fabricated solver statuses. If a witness already meets BB and IR it is
 retained; otherwise a time-limited Gurobi MILP searches for the missing variant.
-If C exceeds the sum of R costs, exact BB plus IR is impossible by aggregate
+If C exceeds the sum of Model I costs, exact BB plus IR is impossible by aggregate
 affordability, and the hard-IR search is skipped with that certificate.
 
 Outputs are in `results/base/d1/DP/cap_study`: a strict JSON study, comparison CSV,
@@ -753,17 +844,35 @@ python -m unittest discover -s tests -p test_dp_analysis.py -q
 The study requires an unrestricted/academic Gurobi licence. No new `src` modules
 or alternative production solver have been introduced.
 
-## Q2 report figures from saved results
+## Q2 report tables and figures
 
-After the cap study and the saved warm-start soft-IR diagnostic, regenerate all
-report figures without rerunning optimization:
+Run this command from the repository root with the archived `Q3(2).zip`
+supplied with the submission:
+
+```bash
+python reproduction/q2_review.py --results-zip '/path/to/Q3(2).zip'
+```
+
+The script uses the existing models. HiGHS, as bundled with SciPy 1.17.0, selects a Model C
+dispatch at each of the seven report cap factors, and Gurobi solves the
+individual LPs that verify its supporting-price ranges. The ranges and the
+minimum participation losses are specific to those selected dispatches.
+The script replays the saved base BB prices and a feasible tighter-cap BB
+witness from `reproduction/q2_bb_checkpoint.json`. It reads the nominal
+soft-IR fit and dispatch from the Q3 archive and checks the solution hash.
+Use `q2_fixed_dispatch.csv`, `q2_base_comparison.csv`, and the figures
+`q2_matched_price_dispatch`, `member_gains`, and `response_ranges` under
+`results/base/d1/DP/report_fixed_dispatch/`. That folder's `cap_only.json` supplies the
+exact supporting prices for the seed-2026 diagnostic.
+
+To plot a separate run of the earlier cap sweep and warm-start diagnostic:
 
 ```bash
 python main.py --day d1 --report-plots
 ```
 
 This reads the matched base-case JSONs in `DP/cap_study/f_1.3`, the cap-study ledger,
-and `DP/diagnostics/bb_ir_delta_0/diagnosis.json` plus `ir_slack_best.sol` under
+and `DP/diagnostics/bb_ir_I_delta_0/diagnosis.json` plus `ir_slack_best.sol` under
 `results/base/d1`. It validates the checkpoint's physical schedules, actual bills,
 outside options and budget against the recorded diagnosis. Day/cap/tariff
 mismatches are rejected. Missing required inputs must be generated first.
@@ -773,7 +882,7 @@ Outputs are in `results/base/d1/DP/report`:
 - `hourly_prices_imports.pdf/png`: aligned posted prices and signed net exchange;
   negative net imports are exports. Curves are steps over one-hour intervals.
 - `member_gains.pdf/png`: four disutility-class panels with common scales and
-  asset order Load, PV, BAT, PV+BAT. Gains are relative to R.
+  asset order Load, PV, BAT, PV+BAT. Gains are relative to Model I.
 - `cap_study.pdf/png`: discrete sampled cap cases; filled markers are certified
   optima, open markers are incumbents. Vertical intervals are solver lower-to-upper
   bounds, not statistical error bars. The status row distinguishes impossible

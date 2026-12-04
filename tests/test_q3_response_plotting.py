@@ -92,10 +92,19 @@ def fixed_price_response_data(tmp_path):
     return root
 
 
+@pytest.mark.parametrize("mode", ["both", "all"])
 def test_q3_response_plots_load_aligned_methods_and_export_figures(
-    fixed_price_response_data, tmp_path
+    fixed_price_response_data, tmp_path, mode
 ):
+    if mode == "both":
+        for method in ("optimistic", "independent"):
+            metadata = fixed_price_response_data / method / "evaluation_metadata.json"
+            settings = json.loads(metadata.read_text())
+            settings["response_mode"] = mode
+            metadata.write_text(json.dumps(settings))
+        # A previous all-method run may still have pessimistic files.
     data = load_q3_response_plot_data(fixed_price_response_data)
+    assert tuple(data['methods']) == (METHODS if mode == "all" else METHODS[:2])
     output = tmp_path / 'figures'
 
     plot_q3_response_cost_decomposition(data, output)

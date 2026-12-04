@@ -22,7 +22,7 @@ from src.model import (
 
 
 def _dp_prices():
-    result_path = Path("results/base/d1/DP/cap_only.json")
+    result_path = Path(__file__).with_name("fixtures") / "d1_c_supported_prices.json"
     with result_path.open(encoding="utf-8") as f:
         dp_results = json.load(f)
     hourly = sorted(dp_results["hourly"], key=lambda row: row["hour"])
@@ -410,9 +410,11 @@ def test_q3_response_mode_cli_routes_saved_price_evaluations():
     with patch.object(main_module, "run_q3_fixed_price_evaluation") as evaluate, \
          patch("sys.argv", [
              "main.py", "--q3-evaluate", "--q3-response-mode", "pessimistic",
+             "--q3-price-file", "saved-prices.json",
          ]), redirect_stdout(io.StringIO()):
         main_module.main()
     assert evaluate.call_args.kwargs["response_mode"] == "pessimistic"
+    assert evaluate.call_args.kwargs["price_file"] == Path("saved-prices.json")
 
     with patch.object(main_module, "run_q3_postprocessing") as postprocess, \
          patch("sys.argv", [

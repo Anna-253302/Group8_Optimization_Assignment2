@@ -1,4 +1,4 @@
-"""Post-processing and validation for Assignment 2, Questions 1 and 2.
+"""Post-processing and validation for Assignment 2.
 
 Reference R and individual-contract I have *individual meters*: gross feeder
 import is the SUM of individual imports, not the positive part of net trade.
@@ -1027,8 +1027,8 @@ def analyse_dp(community, reference, individual, centralized, dp, *, tolerance=1
               f'{cid} settled member cost reconstruction')
         gain_r = float(reference[cid].objective_DKK - settled)
         gain_i = float(individual[cid].objective_DKK - settled)
-        if dp.individual_rationality and gain_r < -tolerance:
-            raise ValueError(f'DP + BB + IR validation failed: {cid} is worse off than Model R')
+        if dp.individual_rationality and gain_i < -tolerance:
+            raise ValueError(f'DP + BB + IR validation failed: {cid} is worse off than Model I')
         members.append(dict(
             consumer_id=cid, archetype=member.archetype, slope_class=member.slope_class,
             has_pv=bool(member.has_pv), has_battery=bool(member.has_battery),
@@ -1102,8 +1102,9 @@ def analyse_dp(community, reference, individual, centralized, dp, *, tolerance=1
         summary['best_bound_DKK'] = bound if np.isfinite(bound) else None
     if dp.individual_rationality:
         summary.update(individual_rationality_enforced=True, individual_rationality_validation_passed=True,
+                       ir_benchmark='I',
                        worse_off_vs_R_count=len(summary['worse_off_vs_R']),
-                       interpretation_note='Optimistic follower responses may be nonunique. Equal community costs do not imply equal prices or schedules. BB and IR against Model R are enforced. No surplus is redistributed.')
+                       interpretation_note='Optimistic follower responses may be nonunique. BB and IR against Model I are enforced. No surplus is redistributed.')
     hourly = [dict(
         hour=t + 1, day_ahead_price_DKK_per_kWh=float(price[t]),
         discounted_import_price_DKK_per_kWh=float(buy[t]),
@@ -1180,7 +1181,8 @@ def soft_ir_report_payload(community, base, diagnosis, solution, *, tolerance=1e
         ref = base_members[cid]
         if abs(bill-diagnosed[cid]['settled_cost_DKK']) > tolerance:
             raise ValueError('Soft-IR checkpoint does not match the diagnosis')
-        if abs(ref['reference_cost_DKK']-diagnosed[cid]['reference_cost_DKK']) > tolerance:
+        benchmark_key = {'R': 'reference_cost_DKK', 'I': 'individual_cost_DKK'}[diagnosis.get('ir_benchmark', 'R')]
+        if abs(ref[benchmark_key]-diagnosed[cid]['reference_cost_DKK']) > tolerance:
             raise ValueError('Soft-IR outside option differs from the selected base case')
         members.append(dict(consumer_id=cid,slope_class=member.slope_class,
                             has_pv=bool(member.has_pv),has_battery=bool(member.has_battery),
@@ -1281,7 +1283,9 @@ def load_dp_report_data(community, results_dir):
             for key in ['reference_cost_DKK','individual_cost_DKK']:
                 if abs(members[cid][key]-reference[cid][key])>1e-5:
                     raise ValueError('Report cases use different R/I outside options')
-    diag_dir = dp/'diagnostics/bb_ir_delta_0'
+    diag_dir = dp/'diagnostics/bb_ir_I_delta_0'
+    if not diag_dir.exists():
+        diag_dir = dp/'diagnostics/bb_ir_delta_0'
     paths.update(diagnosis=diag_dir/'diagnosis.json',soft_solution=diag_dir/'ir_slack_best.sol',
                  study=study_dir/'study.json',ranges=study_dir/'response_ranges.csv')
     diagnosis = json.loads(paths['diagnosis'].read_text())
@@ -1313,7 +1317,7 @@ def load_dp_report_data(community, results_dir):
         summary=case['summary'];members=case['members']
         rows.append(dict(variant=variant,cost_DKK=summary['objectives_DKK']['DP'],
                          manager_surplus_DKK=summary['manager_surplus_DKK'],
-                         total_loss_vs_R_DKK=sum(max(0,-m['gain_vs_R_DKK']) for m in members),
+                         total_loss_vs_I_DKK=sum(max(0,-m['gain_vs_I_DKK']) for m in members),
                          losers_vs_R=len(summary['worse_off_vs_R']),losers_vs_I=len(summary['worse_off_vs_I']),
                          peak_import_kW=summary['peak_import_kW'],exceedance_kWh=summary['exceedance_kWh']))
     _write_csv(folder/'base_comparison.csv',rows)
@@ -1332,11 +1336,11 @@ def export_dp_report_tables(payload, output_dir):
             continue
         c=cases[key];s=c['summary'];m=c['members']
         values=[label,number(s['objectives_DKK']['DP']),number(s['manager_surplus_DKK']),
-                number(sum(max(0,-r['gain_vs_R_DKK']) for r in m)),
+                number(sum(max(0,-r['gain_vs_I_DKK']) for r in m)),
                 f"{len(s['worse_off_vs_R'])}/{len(s['worse_off_vs_I'])}",number(s['peak_import_kW'])]
         rows.append(' & '.join(values)+r' \\')
     base='\n'.join([r'\begin{tabular}{lrrrrr}',r'\toprule',
-                    r'Variant & Cost & $B$ & Losses vs R & Losers R/I & Peak\\',r'\midrule',
+                    r'Variant & Cost & $B$ & Losses vs I & Losers R/I & Peak\\',r'\midrule',
                     *rows,r'\bottomrule',r'\end{tabular}'])+'\n'
     (folder/'base_comparison.tex').write_text(base)
     study=payload['study']['rows'];caps=[]
@@ -1348,7 +1352,7 @@ def export_dp_report_tables(payload, output_dir):
               number(rs['BB']['community_cost_DKK']),names[rs['BB_IR']['outcome']]]
         caps.append(' & '.join(vals)+r' \\')
     cap='\n'.join([r'\begin{tabular}{rrrrl}',r'\toprule',
-                   r'$f$ & Cap [kW] & C cost [DKK] & BB cost [DKK] & BB+IR vs R\\',
+                   r'$f$ & Cap [kW] & C cost [DKK] & BB cost [DKK] & BB+IR vs I\\',
                    r'\midrule',*caps,r'\bottomrule',r'\end{tabular}'])+'\n'
     (folder/'cap_comparison.tex').write_text(cap)
 
@@ -1368,6 +1372,7 @@ def dp_study_row(analysis, factor, variant, *, outcome, method, lower_bound=None
                 exceedance_kWh=s['exceedance_kWh'],
                 total_loss_vs_R_DKK=sum(max(0., -m['gain_vs_R_DKK']) for m in analysis.members),
                 maximum_loss_vs_R_DKK=max(max(0., -m['gain_vs_R_DKK']) for m in analysis.members),
+                total_loss_vs_I_DKK=sum(max(0., -m['gain_vs_I_DKK']) for m in analysis.members),
                 losers_vs_R=len(s['worse_off_vs_R']), losers_vs_I=len(s['worse_off_vs_I']))
 
 
@@ -2338,6 +2343,41 @@ def evaluate_fixed_prices_under_uncertainty(
 # QUESTION 3: EXTENDED OUT-OF-SAMPLE EVALUATION
 # ==========================================================
 
+def q3_scenario_weights(rows):
+    """Return one sample's weights keyed by the saved scenario IDs."""
+    weights = {}
+    for row in rows:
+        scenario = row["scenario_id"]
+        probability = float(row["probability"])
+        if scenario in weights or not np.isfinite(probability) or probability <= 0:
+            raise ValueError("Expected distinct scenario IDs and positive probabilities")
+        weights[scenario] = probability
+    if not np.isclose(sum(weights.values()), 1.0, rtol=0, atol=1e-9):
+        raise ValueError("Q3 scenario weights must sum to one")
+    return weights
+
+
+def q3_mean_member_losses(rows, weights):
+    """Compute each member's mean positive loss against its Model I option."""
+    members = {}
+    for row in rows:
+        member = row["consumer_id"]
+        scenario = row["scenario_id"]
+        losses = members.setdefault(member, {})
+        gain = float(row["gain_vs_I_DKK"])
+        if scenario not in weights or scenario in losses or not np.isfinite(gain):
+            raise ValueError(f"Invalid loss observation for {member} in scenario {scenario}")
+        if not np.isclose(float(row["probability"]), weights[scenario], rtol=0, atol=1e-9):
+            raise ValueError(f"Unexpected scenario weight for {member} in scenario {scenario}")
+        losses[scenario] = max(0.0, -gain)
+    if not members or any(losses.keys() != weights.keys() for losses in members.values()):
+        raise ValueError("Every member must have a loss observation for every scenario")
+    return {
+        member: sum(weight * losses[scenario] for scenario, weight in weights.items())
+        for member, losses in members.items()
+    }
+
+
 def calculate_q3_manager_surplus(scenario, *, tolerance=1e-5):
     """Reconcile a fixed-price scenario's manager and member costs in DKK."""
     if not np.isfinite(tolerance) or tolerance <= 0:
@@ -2365,9 +2405,9 @@ def calculate_q3_manager_surplus(scenario, *, tolerance=1e-5):
 
 
 def calculate_q3_reference_costs(community, scenarios):
-    """Solve Model R for each realized scenario; return scenario/member DKK costs."""
+    """Solve Model I with fixed nominal individual caps under realized preferences."""
     from dataclasses import replace
-    from .model import solve_community
+    from .model import solve_individual_contracts
 
     scenarios = list(scenarios)
     if not scenarios:
@@ -2387,10 +2427,10 @@ def calculate_q3_reference_costs(community, scenarios):
         ids = [member.consumer_id for member in members]
         if len(ids) != len(set(ids)) or set(ids) != expected_ids:
             raise ValueError(f"Scenario {sid}: members do not match the community")
-        result = solve_community(replace(community, members=members), model_type="R")
+        result = solve_individual_contracts(replace(community, members=members))
         if set(result) != expected_ids:
-            raise ValueError(f"Scenario {sid}: Model R returned mismatched members")
+            raise ValueError(f"Scenario {sid}: Model I returned mismatched members")
         costs[sid] = {cid: float(result[cid].objective_DKK) for cid in ids}
         if not np.all(np.isfinite(list(costs[sid].values()))):
-            raise ValueError(f"Scenario {sid}: Model R returned a nonfinite cost")
+            raise ValueError(f"Scenario {sid}: Model I returned a nonfinite cost")
     return costs

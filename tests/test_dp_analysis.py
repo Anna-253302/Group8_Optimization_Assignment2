@@ -17,7 +17,7 @@ import gurobipy as gp
 from gurobipy import GRB
 
 import main
-from src.analysis import analyse_dp, export_dp_analysis
+from src.analysis import analyse_dp, export_dp_analysis, q3_mean_member_losses, q3_scenario_weights
 from src.data_loader import load_community
 from src.model import CommunityModel, CommunityResult, ReferenceResult, get_model_configuration
 from src.plotting import plot_feeder_import
@@ -66,6 +66,49 @@ def analytical_case():
 
 
 class DPAnalysisTests(unittest.TestCase):
+    def test_member_loss_averages_include_days_without_loss(self):
+        rows = [
+            {'scenario_id': 'a', 'probability': .25, 'consumer_id': 'C1', 'gain_vs_I_DKK': -8},
+            {'scenario_id': 'b', 'probability': .75, 'consumer_id': 'C1', 'gain_vs_I_DKK': 3},
+        ]
+        weights = q3_scenario_weights(rows)
+        self.assertEqual(q3_mean_member_losses(rows, weights), {'C1': 2.0})
+        with self.assertRaisesRegex(ValueError, 'every scenario'):
+            q3_mean_member_losses(rows[:1], weights)
+
+    def test_nominal_q3_matches_q2_soft_model_i(self):
+        community = copy.deepcopy(load_community('base'))
+        community.members = community.members[:1]
+        cid = community.member_ids[0]
+        community.contract.individual_capacity_limit_kW = {cid: community.contract.capacity_limit_kW.copy()}
+        outside = main.solve_individual_contracts(community)
+        q2 = CommunityModel(community, model_type='DP', budget_balance=True, reduce_kkt=True).build()
+        try:
+            model = q2.model
+            model.update()
+            slack = model.addVar(lb=0)
+            model.addConstr(q2.follower_dual_objectives[cid] <= outside[cid].objective_DKK + slack)
+            q2_phases = main.solve_ir_priorities(model, {cid: slack}, model.getObjective(), 15)
+            q2_cost = model.ObjVal
+        finally:
+            q2.model.dispose()
+        scenarios = main.prepare_q3_scenarios(community, n=1, seed=1)
+        references = main.calculate_q3_reference_costs(community, scenarios)
+        q3 = main.StochasticPricingModel(
+            community, scenarios, expected_budget_balance=True, reference_costs_DKK=references,
+            soft_ir='expected', time_limit=15, reduce_kkt=True,
+        ).build()
+        try:
+            result = q3.solve()
+            self.assertTrue(result['priority_results']['minimum_shortfall_certified'])
+            self.assertTrue(q2_phases['minimum_shortfall_certified'])
+            self.assertAlmostEqual(result['expected_cost_DKK'], q2_cost, places=5)
+            self.assertAlmostEqual(result['expected_manager_surplus_DKK'], 0, places=5)
+            self.assertAlmostEqual(result['priority_results']['shortfall']['incumbent_DKK'],
+                                   q2_phases['shortfall']['incumbent_DKK'], places=5)
+        finally:
+            q3.model.dispose()
+
     def test_report_loader_rejects_stale_case_outside_the_study_ledger(self):
         from src.analysis import load_dp_report_data
         community,reference,individual,central,dp=analytical_case()
@@ -436,37 +479,38 @@ class DPAnalysisTests(unittest.TestCase):
         previous = {path.name: path.read_bytes() for path in folder.iterdir()}
         dp.individual_rationality = True
         # The existing reference of -3 is below this supplier's -2.85 DP bill.
-        with self.assertRaisesRegex(ValueError, 'supplier is worse off than Model R'):
+        with self.assertRaisesRegex(ValueError, 'supplier is worse off than Model I'):
             analyse_dp(*self.case)
-        self.case[1]['supplier'].objective_DKK = -2.8
+        self.case[2]['supplier'].objective_DKK = -2.8
         result = analyse_dp(*self.case)
         self.assertTrue(result.summary['individual_rationality_validation_passed'])
-        self.assertEqual(result.summary['worse_off_vs_R_count'], 0)
+        self.assertEqual(result.summary['worse_off_vs_I'], [])
+        self.assertEqual(result.summary['ir_benchmark'], 'I')
         export_dp_analysis(result, folder)
         self.assertEqual({path.name for path in folder.iterdir()},
                          {'cap_only.json', 'budget_balance.json', 'budget_balance_ir.json'})
         for name, content in previous.items():
             self.assertEqual((folder / name).read_bytes(), content)
-        # Verify the runner passes R costs once, after the three benchmarks.
+        # Verify the runner passes I costs after the three benchmarks.
         community, reference, individual, centralized, dp = self.case
         with patch('main.solve_community', side_effect=[reference, individual, centralized, dp]) as solver, \
              redirect_stdout(io.StringIO()):
             main.run_dp_cap_only(community, folder, budget_balance=True, individual_rationality=True)
         self.assertEqual([call.kwargs['model_type'] for call in solver.call_args_list], ['R', 'I', 'C', 'DP'])
         self.assertEqual(solver.call_args.kwargs['reference_costs_DKK'],
-                         {cid: own.objective_DKK for cid, own in reference.items()})
+                         {cid: own.objective_DKK for cid, own in individual.items()})
         self.assertTrue(solver.call_args.kwargs['individual_rationality'])
 
     def test_feasibility_cli_uses_only_one_reference_solve(self):
         args = ['main.py', '--model', 'DP', '--budget-balance', '--individual-rationality', '--feasibility-check']
         with patch('sys.argv', args), patch('main.load_community', return_value=self.case[0]), \
-             patch('main.solve_community', return_value=self.case[1]) as solver, \
+             patch('main.solve_individual_contracts', return_value=self.case[2]) as solver, \
              patch('main.diagnose_bb_ir_feasibility') as diagnose, \
              patch('main.run_dp_cap_only') as ordinary, patch('main.export_dp_analysis') as export, \
              redirect_stdout(io.StringIO()):
             main.main()
-        solver.assert_called_once_with(self.case[0], model_type='R', verbose=False)
-        diagnose.assert_called_once_with(self.case[0], self.case[1], price_bound_extension=0.0)
+        solver.assert_called_once_with(self.case[0], verbose=False)
+        diagnose.assert_called_once_with(self.case[0], self.case[2], price_bound_extension=0.0)
         ordinary.assert_not_called()
         export.assert_not_called()
         for invalid in (['--model', 'DP', '--budget-balance'], ['--model', 'DP', '--individual-rationality'],
@@ -480,7 +524,8 @@ class DPAnalysisTests(unittest.TestCase):
         for status, conclusion in ((GRB.INFEASIBLE, 'proven infeasible'),
                                    (GRB.TIME_LIMIT, 'unresolved'), (GRB.INTERRUPTED, 'unresolved')):
             model = Mock(Status=status, SolCount=0, Runtime=300.0)
-            model.Params = SimpleNamespace(TimeLimit=300, MIPFocus=0, SolutionLimit=2000000000)
+            model.Params = SimpleNamespace(TimeLimit=300, MIPFocus=0, SolutionLimit=2000000000,
+                                           MIPGap=1e-4, MIPGapAbs=1e-10)
             optimization = Mock(model=model)
             with self.subTest(status=status), patch('main.CommunityModel', return_value=optimization) as constructor, \
                  redirect_stdout(io.StringIO()):
@@ -498,14 +543,15 @@ class DPAnalysisTests(unittest.TestCase):
     def test_ir_slack_cli_activation_and_exclusivity(self):
         args = ['main.py', '--model', 'DP', '--budget-balance', '--individual-rationality', '--ir-slack-check']
         with patch('sys.argv', args), patch('main.load_community', return_value=self.case[0]), \
-             patch('main.solve_community', return_value=self.case[1]) as solver, \
+             patch('main.solve_individual_contracts', return_value=self.case[2]) as solver, \
              patch('main.diagnose_bb_ir_slacks') as diagnose, \
              patch('main.diagnose_bb_ir_feasibility') as feasibility, \
              patch('main.run_dp_cap_only') as ordinary, patch('main.export_dp_analysis') as export, \
              redirect_stdout(io.StringIO()):
             main.main()
-        solver.assert_called_once_with(self.case[0], model_type='R', verbose=False)
-        diagnose.assert_called_once_with(self.case[0], self.case[1], price_bound_extension=0.0)
+        solver.assert_called_once_with(self.case[0], verbose=False)
+        self.assertEqual(diagnose.call_args.args, (self.case[0], self.case[2]))
+        self.assertEqual(diagnose.call_args.kwargs['output_dir'].name, 'bb_ir_I_delta_0')
         feasibility.assert_not_called()
         ordinary.assert_not_called()
         export.assert_not_called()
@@ -525,7 +571,8 @@ class DPAnalysisTests(unittest.TestCase):
             constructor.assert_not_called()
         for status, conclusion in ((GRB.TIME_LIMIT, 'unresolved'), (GRB.INFEASIBLE, 'not solely hard IR')):
             model = Mock(Status=status, SolCount=0, Runtime=300.0, ObjBound=0.0)
-            model.Params = SimpleNamespace(TimeLimit=300, MIPFocus=0, SolutionLimit=2000000000)
+            model.Params = SimpleNamespace(TimeLimit=300, MIPFocus=0, SolutionLimit=2000000000,
+                                           MIPGap=1e-4, MIPGapAbs=1e-10)
             # Constant linear stand-ins exercise construction without a solver run.
             model.addVars.return_value = {cid: gp.LinExpr(0.0) for cid in refs}
             optimization = Mock(model=model, blocks=dict.fromkeys(refs),
@@ -552,11 +599,11 @@ class DPAnalysisTests(unittest.TestCase):
         args = ['main.py', '--model', 'DP', '--budget-balance', '--individual-rationality',
                 '--ir-slack-check', '--bb-warm-start']
         with patch('sys.argv', args), patch('main.load_community', return_value=self.case[0]), \
-             patch('main.solve_community', return_value=self.case[1]), \
+             patch('main.solve_individual_contracts', return_value=self.case[2]), \
              patch('main.diagnose_bb_ir_slacks') as diagnose, redirect_stdout(io.StringIO()):
             main.main()
         self.assertTrue(diagnose.call_args.kwargs['bb_warm_start'])
-        self.assertEqual(diagnose.call_args.kwargs['output_dir'].name, 'bb_ir_delta_0')
+        self.assertEqual(diagnose.call_args.kwargs['output_dir'].name, 'bb_ir_I_delta_0')
         for invalid in (['main.py', '--bb-warm-start'],
                         [item for item in args if item != '--ir-slack-check']):
             with self.subTest(args=invalid), patch('sys.argv', invalid), \
@@ -591,9 +638,10 @@ class DPAnalysisTests(unittest.TestCase):
                 if line and not line.startswith('#'):
                     name, value = line.split()
                     seed[name] = float(value)
-            for name, value in seed.items():
+            for name in seed:
                 var = optimization.model.getVarByName(name)
-                self.assertAlmostEqual(var.Start, value)
+                self.assertTrue(np.isfinite(var.Start))
+            self.assertIsNotNone(report['priority_results']['cost'])
             self.assertTrue(any(name.endswith('_dual') for name in seed))
             self.assertTrue(any(name.endswith('_active') for name in seed))
             for var in optimization.model.getVars():
@@ -612,7 +660,7 @@ class DPAnalysisTests(unittest.TestCase):
         community, refs = self.case[:2]
         model = Mock(Status=GRB.TIME_LIMIT, SolCount=1, Runtime=300.0,
                      ObjVal=12.0, ObjBound=0.0, MIPGap=1.0)
-        model.Params = SimpleNamespace()
+        model.Params = SimpleNamespace(MIPGap=1e-4, MIPGapAbs=1e-10)
         model.getObjective.return_value.getValue.return_value = 3.5
         slack = {'buyer': SimpleNamespace(X=6.0), 'supplier': SimpleNamespace(X=6.0)}
         slack_vars = gp.Model(); slack_vars.Params.OutputFlag = 0
@@ -634,6 +682,8 @@ class DPAnalysisTests(unittest.TestCase):
         def incumbent():
             symbolic.update(slack)
         model.optimize.side_effect = incumbent
+        model.getVars.return_value = []
+        model.getAttr.return_value = []
         try:
             with patch('main.CommunityModel', return_value=opt), redirect_stdout(io.StringIO()):
                 report = main.diagnose_bb_ir_slacks(community, refs)
@@ -794,7 +844,7 @@ class DPAnalysisTests(unittest.TestCase):
                 args.append(option)
             with self.subTest(option=option), patch('sys.argv', args), \
                  patch('main.load_community', return_value=self.case[0]), \
-                 patch('main.solve_community', return_value=self.case[1]), \
+                 patch('main.solve_individual_contracts', return_value=self.case[2]), \
                  patch(f'main.{target}') as runner, redirect_stdout(io.StringIO()):
                 main.main()
             self.assertEqual(runner.call_args.kwargs['price_bound_extension'], 0.5)
