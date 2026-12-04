@@ -13,6 +13,8 @@ dependencies:
   - numpy>=1.26
   - pandas>=2.1
   - matplotlib>=3.8
+  - scipy=1.17.0
+  - pytest>=8.0,<10
   # Optional: notebooks
   - jupyterlab>=4.2
   - ipykernel>=6.29

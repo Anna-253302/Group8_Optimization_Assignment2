@@ -683,13 +683,18 @@ def _q3_validate_fixed_price_method(method, folder):
 
 
 def load_q3_response_plot_data(evaluation_dir):
-    """Load and validate matched fixed-price response exports for all three methods."""
+    """Load and validate the methods requested in a matched fixed-price run."""
     root = Path(evaluation_dir)
-    methods = {
-        method: _q3_validate_fixed_price_method(method, root / method)
-        for method in Q3_RESPONSE_ORDER
-    }
-    reference_metadata = methods[Q3_RESPONSE_ORDER[0]]['metadata']
+    first = Q3_RESPONSE_ORDER[0]
+    optimistic = _q3_validate_fixed_price_method(first, root / first)
+    reference_metadata = optimistic['metadata']
+    mode = reference_metadata.get('response_mode')
+    if mode not in {'both', 'all'}:
+        raise ValueError(f'{root}: response figures require --q3-response-mode both or all')
+    additional_methods = Q3_RESPONSE_ORDER[1:2] if mode == 'both' else Q3_RESPONSE_ORDER[1:]
+    methods = {first: optimistic}
+    for method in additional_methods:
+        methods[method] = _q3_validate_fixed_price_method(method, root / method)
     shared_settings = (
         'community', 'day', 'price_source', 'response_mode', 'scenario_count', 'seed',
         'scenario_ids', 'optimal_face_tolerance_DKK', 'constraint_tolerance',
@@ -698,8 +703,10 @@ def load_q3_response_plot_data(evaluation_dir):
     for field in shared_settings:
         if field not in reference_metadata:
             raise ValueError(f'{Q3_RESPONSE_ORDER[0]}: metadata is missing evaluation setting {field}')
-    for method in Q3_RESPONSE_ORDER[1:]:
+    for method in additional_methods:
         metadata = methods[method]['metadata']
+        if metadata.get('price_export') != reference_metadata.get('price_export'):
+            raise ValueError(f'{method}: price export differs from the optimistic run')
         for field in shared_settings:
             if field not in metadata:
                 raise ValueError(f'{method}: metadata is missing evaluation setting {field}')
@@ -740,9 +747,7 @@ def _q3_response_plot_data(evaluation_data):
         return load_q3_response_plot_data(evaluation_data)
     if isinstance(evaluation_data, Mapping):
         methods = evaluation_data.get('methods')
-        if isinstance(methods, Mapping) and all(
-            method in methods for method in Q3_RESPONSE_ORDER
-        ):
+        if isinstance(methods, Mapping) and {'optimistic', 'independent'} <= methods.keys():
             return evaluation_data
     raise TypeError('Expected an evaluation directory or loaded Q3 response plot data')
 
@@ -758,11 +763,11 @@ def _q3_response_weights(method_data):
 def plot_q3_response_cost_decomposition(evaluation_data, output_dir):
     """Plot expected community cost components for all fixed-price responses."""
     data = _q3_response_plot_data(evaluation_data)
-    expected_components = np.zeros((len(Q3_RESPONSE_ORDER), len(Q3_COST_COMPONENTS)))
-    expected_totals = np.zeros(len(Q3_RESPONSE_ORDER))
+    methods = data['methods']
+    expected_components = np.zeros((len(methods), len(Q3_COST_COMPONENTS)))
+    expected_totals = np.zeros(len(methods))
     tolerance = float(data['settings'].get('objective_reconstruction_tolerance_DKK', 1e-5))
-    for index, method in enumerate(Q3_RESPONSE_ORDER):
-        method_data = data['methods'][method]
+    for index, (method, method_data) in enumerate(methods.items()):
         rows = method_data['scenario_rows']
         weights = _q3_response_weights(method_data)
         for component_index, (field, _) in enumerate(Q3_COST_COMPONENTS):
@@ -782,8 +787,8 @@ def plot_q3_response_cost_decomposition(evaluation_data, output_dir):
     fig, ax = plt.subplots(figsize=(6.3, 3.4), layout='constrained')
     fig.patch.set_facecolor('white')
     ax.set_facecolor('white')
-    x = np.arange(len(Q3_RESPONSE_ORDER))
-    positive = np.zeros(len(Q3_RESPONSE_ORDER))
+    x = np.arange(len(methods))
+    positive = np.zeros(len(methods))
     negative = positive.copy()
     component_colors = ('#4477AA', '#EE6677', '#228833', '#CCBB44', '#AA3377')
     for index, (_, label) in enumerate(Q3_COST_COMPONENTS):
@@ -799,7 +804,7 @@ def plot_q3_response_cost_decomposition(evaluation_data, output_dir):
             textcoords='offset points', ha='center', va='bottom', fontsize=8,
         )
     ax.axhline(0, color='#444444', lw=.8)
-    ax.set_xticks(x, [Q3_RESPONSE_LABELS[name] for name in Q3_RESPONSE_ORDER])
+    ax.set_xticks(x, [Q3_RESPONSE_LABELS[name] for name in methods])
     ax.set_ylabel('Expected community cost [DKK/day]')
     ax.grid(axis='y', alpha=.17)
     ax.set_axisbelow(True)
@@ -823,8 +828,8 @@ def plot_q3_response_import_profiles(evaluation_data, output_dir):
     fig.patch.set_facecolor('white')
     ax.set_facecolor('white')
     reference_hours = reference_capacity = None
-    for method in Q3_RESPONSE_ORDER:
-        rows = data['methods'][method]['hourly_rows']
+    for method, method_data in data['methods'].items():
+        rows = method_data['hourly_rows']
         hours, imports, weights = _q3_hourly_matrix(rows, 'community_import_kW')
         _, capacities, _ = _q3_hourly_matrix(rows, 'capacity_limit_kW')
         if not np.array_equal(hours, np.arange(1, 25)):
@@ -862,8 +867,9 @@ def plot_q3_response_import_profiles(evaluation_data, output_dir):
     ax.grid(axis='y', alpha=.17)
     ax.set_axisbelow(True)
     handles, labels = ax.get_legend_handles_labels()
-    handles.insert(3, Patch(facecolor='#777777', alpha=.18, label='5th–95th percentile band'))
-    labels.insert(3, '5th–95th percentile band')
+    band_position = len(data['methods'])
+    handles.insert(band_position, Patch(facecolor='#777777', alpha=.18, label='5th–95th percentile band'))
+    labels.insert(band_position, '5th–95th percentile band')
     ax.legend(handles, labels, ncol=2, frameon=False)
     _save_report_figure(fig, output_dir, 'q3_response_import_profiles', dpi=300)
 
@@ -872,10 +878,10 @@ def _plot_q3_response_distribution(evaluation_data, output_dir, *, field, ylabel
                                    zero_reference=False):
     """Use empirical boxplot statistics and probability-weighted expected markers."""
     data = _q3_response_plot_data(evaluation_data)
+    methods = data['methods']
     values = []
     expected = []
-    for method in Q3_RESPONSE_ORDER:
-        method_data = data['methods'][method]
+    for method, method_data in methods.items():
         rows = method_data['scenario_rows']
         weights = _q3_response_weights(method_data)
         samples = np.array([
@@ -894,20 +900,20 @@ def _plot_q3_response_distribution(evaluation_data, output_dir, *, field, ylabel
         flierprops={'marker': 'o', 'markersize': 2.8, 'markerfacecolor': '#666666',
                     'markeredgecolor': '#666666', 'alpha': .55},
     )
-    for patch, method in zip(boxplot['boxes'], Q3_RESPONSE_ORDER):
+    for patch, method in zip(boxplot['boxes'], methods):
         patch.set_facecolor(Q3_RESPONSE_COLORS[method])
         patch.set_alpha(.55)
         patch.set_edgecolor(Q3_RESPONSE_COLORS[method])
     ax.scatter(
-        np.arange(1, len(Q3_RESPONSE_ORDER) + 1), expected,
+        np.arange(1, len(methods) + 1), expected,
         marker='D', s=26, facecolor='white', edgecolor='#222222', linewidth=.9,
         zorder=4, label='Probability-weighted expected value',
     )
     if zero_reference:
         ax.axhline(0, color='#444444', linestyle='--', lw=1, label='Budget balance')
     ax.set_xticks(
-        np.arange(1, len(Q3_RESPONSE_ORDER) + 1),
-        [Q3_RESPONSE_LABELS[name] for name in Q3_RESPONSE_ORDER],
+        np.arange(1, len(methods) + 1),
+        [Q3_RESPONSE_LABELS[name] for name in methods],
     )
     ax.set_ylabel(ylabel)
     ax.grid(axis='y', alpha=.17)

@@ -1,0 +1,172 @@
+{
+  "source": "Q2 report workflow, base Model C supporting prices",
+  "summary": {
+    "objectives_DKK": {
+      "DP": 372.1624344736843
+    }
+  },
+  "hourly": [
+    {
+      "hour": 1,
+      "dp_internal_price_DKK_per_kWh": 1.4100000000000001
+    },
+    {
+      "hour": 2,
+      "dp_internal_price_DKK_per_kWh": 1.4100000000000001
+    },
+    {
+      "hour": 3,
+      "dp_internal_price_DKK_per_kWh": 1.4100000000000001
+    },
+    {
+      "hour": 4,
+      "dp_internal_price_DKK_per_kWh": 1.41
+    },
+    {
+      "hour": 5,
+      "dp_internal_price_DKK_per_kWh": 1.41
+    },
+    {
+      "hour": 6,
+      "dp_internal_price_DKK_per_kWh": 1.41
+    },
+    {
+      "hour": 7,
+      "dp_internal_price_DKK_per_kWh": 1.41
+    },
+    {
+      "hour": 8,
+      "dp_internal_price_DKK_per_kWh": 1.41
+    },
+    {
+      "hour": 9,
+      "dp_internal_price_DKK_per_kWh": 1.91
+    },
+    {
+      "hour": 10,
+      "dp_internal_price_DKK_per_kWh": 3.41
+    },
+    {
+      "hour": 11,
+      "dp_internal_price_DKK_per_kWh": 3.41
+    },
+    {
+      "hour": 12,
+      "dp_internal_price_DKK_per_kWh": 5.41
+    },
+    {
+      "hour": 13,
+      "dp_internal_price_DKK_per_kWh": 3.41
+    },
+    {
+      "hour": 14,
+      "dp_internal_price_DKK_per_kWh": 3.41
+    },
+    {
+      "hour": 15,
+      "dp_internal_price_DKK_per_kWh": 2.41
+    },
+    {
+      "hour": 16,
+      "dp_internal_price_DKK_per_kWh": 1.89525
+    },
+    {
+      "hour": 17,
+      "dp_internal_price_DKK_per_kWh": 1.89525
+    },
+    {
+      "hour": 18,
+      "dp_internal_price_DKK_per_kWh": 1.625
+    },
+    {
+      "hour": 19,
+      "dp_internal_price_DKK_per_kWh": 2.0
+    },
+    {
+      "hour": 20,
+      "dp_internal_price_DKK_per_kWh": 2.4
+    },
+    {
+      "hour": 21,
+      "dp_internal_price_DKK_per_kWh": 2.1
+    },
+    {
+      "hour": 22,
+      "dp_internal_price_DKK_per_kWh": 1.89525
+    },
+    {
+      "hour": 23,
+      "dp_internal_price_DKK_per_kWh": 1.525
+    },
+    {
+      "hour": 24,
+      "dp_internal_price_DKK_per_kWh": 1.41
+    }
+  ],
+  "members": [
+    {
+      "consumer_id": "C1",
+      "settled_cost_DP_DKK": 40.25975
+    },
+    {
+      "consumer_id": "C1_PV",
+      "settled_cost_DP_DKK": 21.626704999999998
+    },
+    {
+      "consumer_id": "C1_B",
+      "settled_cost_DP_DKK": 34.856286184210525
+    },
+    {
+      "consumer_id": "C1_PVB",
+      "settled_cost_DP_DKK": 16.223241184210522
+    },
+    {
+      "consumer_id": "C2",
+      "settled_cost_DP_DKK": 43.26515
+    },
+    {
+      "consumer_id": "C2_PV",
+      "settled_cost_DP_DKK": 24.632105
+    },
+    {
+      "consumer_id": "C2_B",
+      "settled_cost_DP_DKK": 37.86168618421052
+    },
+    {
+      "consumer_id": "C2_PVB",
+      "settled_cost_DP_DKK": 19.22864118421052
+    },
+    {
+      "consumer_id": "C3",
+      "settled_cost_DP_DKK": 48.26515
+    },
+    {
+      "consumer_id": "C3_PV",
+      "settled_cost_DP_DKK": 29.632104999999996
+    },
+    {
+      "consumer_id": "C3_B",
+      "settled_cost_DP_DKK": 42.86168618421053
+    },
+    {
+      "consumer_id": "C3_PVB",
+      "settled_cost_DP_DKK": 24.22864118421053
+    },
+    {
+      "consumer_id": "C4",
+      "settled_cost_DP_DKK": 50.26514999999999
+    },
+    {
+      "consumer_id": "C4_PV",
+      "settled_cost_DP_DKK": 31.632104999999996
+    },
+    {
+      "consumer_id": "C4_B",
+      "settled_cost_DP_DKK": 44.86168618421052
+    },
+    {
+      "consumer_id": "C4_PVB",
+      "settled_cost_DP_DKK": 26.22864118421052
+    }
+  ]
+}

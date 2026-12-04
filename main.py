@@ -896,13 +896,19 @@ def run_q3_fixed_price_evaluation(
     seed=1,
     response_mode="independent",
     optimal_face_tolerance_DKK=1e-6,
+    price_file=None,
 ):
     """Evaluate saved Q2 prices on nominal and uncertain preference draws."""
     from src.analysis import calculate_q3_reference_costs
 
-    dp_path = Path(output_dir) / "DP" / "cap_only.json"
-    with dp_path.open(encoding="utf-8") as f:
-        dp_results = json.load(f)
+    dp_path = Path(price_file) if price_file is not None else Path(output_dir) / "DP" / "cap_only.json"
+    dp_record = dp_path.read_bytes()
+    dp_results = json.loads(dp_record)
+    if price_file is not None:
+        summary = dp_results["summary"]
+        if (summary["community"], summary["day"]) != (community.community, community.day):
+            raise ValueError(f"{dp_path}: posted prices belong to a different community or day")
+    price_export = {"filename": dp_path.name, "sha256": hashlib.sha256(dp_record).hexdigest()}
 
     hourly = sorted(dp_results["hourly"], key=lambda row: row["hour"])
     prices = np.asarray(
@@ -1025,6 +1031,7 @@ def run_q3_fixed_price_evaluation(
             "community": community.community,
             "day": community.day,
             "price_source": "deterministic DP Cap Only",
+            "price_export": price_export,
             "response_method": method,
             "response_mode": response_mode,
             "optimal_face_tolerance_DKK": evaluated["optimal_face_tolerance_DKK"],
@@ -1238,6 +1245,7 @@ def run_q3_fixed_price_evaluation(
             "community": community.community,
             "day": community.day,
             "price_source": "deterministic DP Cap Only",
+            "price_export": price_export,
             "response_method": method,
             "response_mode": response_mode,
             "scenario_count": scenario_count,
@@ -1329,6 +1337,8 @@ def main() -> None:
     ap.add_argument("--q3-optimize", action="store_true",help="Optimize stochastic dynamic prices")
     ap.add_argument("--q3-seed", type=int, default=1,
                     help="Random seed for Question 3 preference scenarios (default: 1)")
+    ap.add_argument("--q3-price-file", type=Path,
+                    help="Saved cap-only price export for --q3-evaluate")
     ap.add_argument("--validate-fixed-prices", action="store_true", help="Validate independent consumer responses against Q2 DP results",)
     ap.add_argument("--model", choices=["R", "I", "C", "DP", "both", "all", "none"], default="all",
                     help="R, I, C, DP (Q2 Cap Only), both (R+I), all (R+I+C), or none")
@@ -1409,6 +1419,8 @@ def main() -> None:
         ap.error(f'--q3-runs cannot be combined with --q3-plot-scope {args.q3_plot_scope}')
     if args.q3_scenarios and args.q3_evaluate:
         ap.error("--q3-scenarios and --q3-evaluate are mutually exclusive")
+    if args.q3_price_file is not None and not args.q3_evaluate:
+        ap.error("--q3-price-file requires --q3-evaluate")
     if args.q3_response_mode != "independent" and not (
         args.q3_evaluate or args.q3_postprocess
     ):
@@ -1533,6 +1545,7 @@ def main() -> None:
             seed=args.q3_seed,
             response_mode=args.q3_response_mode,
             optimal_face_tolerance_DKK=args.q3_optimal_face_tolerance,
+            price_file=args.q3_price_file,
         )
         return
     if args.validate_fixed_prices:

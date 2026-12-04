@@ -654,6 +654,35 @@ def solve_fixed_price_member(
     )
 
 
+def _add_exact_community_meter(
+    model: gp.Model,
+    grid_import: gp.Var,
+    grid_export: gp.Var,
+    exceedance: gp.Var,
+    capacity_limit: float,
+    cap_exceeded: gp.Var,
+    *,
+    zero_exceedance_name: str,
+    exact_exceedance_name: str,
+    lower_bound_name: str | None = None,
+) -> None:
+    """Enforce one-hour net metering and actual cap excess.
+
+    The pricing models build the exceedance lower bound earlier, with the
+    contract. Fixed-price replay supplies its name to add it here.
+    """
+    model.addSOS(GRB.SOS_TYPE1, [grid_import, grid_export])
+    excess = grid_import - float(capacity_limit)
+    if lower_bound_name is not None:
+        model.addConstr(exceedance >= excess, name=lower_bound_name)
+    model.addGenConstrIndicator(
+        cap_exceeded, 0, exceedance == 0, name=zero_exceedance_name
+    )
+    model.addGenConstrIndicator(
+        cap_exceeded, 1, exceedance == excess, name=exact_exceedance_name
+    )
+
+
 def solve_fixed_price_community_response(
     community: CommunityData,
     prices: np.ndarray,
@@ -783,19 +812,12 @@ def solve_fixed_price_community_response(
                 community_import[t] - community_export[t] == aggregate_net[t],
                 name=f"community_meter_balance[{t}]",
             )
-            model.addSOS(GRB.SOS_TYPE1, [community_import[t], community_export[t]])
-            model.addConstr(
-                exceedance[t] >= community_import[t] - float(capacity[t]),
-                name=f"community_capacity_exceedance[{t}]",
-            )
-            model.addGenConstrIndicator(
-                exceeded[t], 0, exceedance[t] == 0,
-                name=f"zero_exceedance[{t}]",
-            )
-            model.addGenConstrIndicator(
-                exceeded[t], 1,
-                exceedance[t] == community_import[t] - float(capacity[t]),
-                name=f"exact_exceedance[{t}]",
+            _add_exact_community_meter(
+                model, community_import[t], community_export[t], exceedance[t],
+                capacity[t], exceeded[t],
+                zero_exceedance_name=f"zero_exceedance[{t}]",
+                exact_exceedance_name=f"exact_exceedance[{t}]",
+                lower_bound_name=f"community_capacity_exceedance[{t}]",
             )
 
         procurement = gp.quicksum(
@@ -1176,15 +1198,14 @@ class CommunityModel:
         """For BB only, exclude simultaneous trade and inflated DSO penalties."""
         m = self.model
         active = m.addVars(self.T, vtype=GRB.BINARY, name='bb_cap_exceeded')
+        cap = self.community.contract.capacity_limit_kW
         for t in self.T:
-            m.addSOS(GRB.SOS_TYPE1, [self.community_import[t], self.community_export[t]])
-            m.addGenConstrIndicator(active[t], 0, self.exceedance[t] == 0,
-                                    name=f'bb_zero_exceedance[{t}]')
-            m.addGenConstrIndicator(
-                active[t], 1,
-                self.exceedance[t] == self.community_import[t]
-                - float(self.community.contract.capacity_limit_kW[t]),
-                name=f'bb_exact_exceedance[{t}]')
+            _add_exact_community_meter(
+                m, self.community_import[t], self.community_export[t], self.exceedance[t],
+                cap[t], active[t],
+                zero_exceedance_name=f'bb_zero_exceedance[{t}]',
+                exact_exceedance_name=f'bb_exact_exceedance[{t}]',
+            )
 
     def _build_budget_balance(self):
         """Enforce zero manager surplus using linear follower-duality payments."""
@@ -1684,26 +1705,11 @@ class StochasticPricingModel:
                 )
 
                 for t in T:
-                    imp = self.imports[s][t]
-                    exp = self.exports[s][t]
-                    exceed = self.exceedance[s][t]
-
-                    # No simultaneous import and export
-                    m.addSOS(
-                        GRB.SOS_TYPE1, [imp, exp]
-                    )
-
-                    # Exact cap exceedance
-                    m.addGenConstrIndicator(
-                        active[t], 0,
-                        exceed == 0,
-                        name=f"bb_no_exceed_s{s}_t{t}"
-                    )
-
-                    m.addGenConstrIndicator(
-                        active[t], 1,
-                        exceed == imp - float(cap[t]),
-                        name=f"bb_exceed_s{s}_t{t}"
+                    _add_exact_community_meter(
+                        m, self.imports[s][t], self.exports[s][t], self.exceedance[s][t],
+                        cap[t], active[t],
+                        zero_exceedance_name=f"bb_no_exceed_s{s}_t{t}",
+                        exact_exceedance_name=f"bb_exceed_s{s}_t{t}",
                     )
 
             # Expected manager surplus
