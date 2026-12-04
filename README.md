@@ -359,13 +359,13 @@ early-termination reporting and exports. Run them with
 ### 1.7 Question 3: Fixed-Price Evaluation Under Preference Uncertainty
 
 After generating the deterministic Q2 Cap Only prices, evaluate member responses
-to those same prices under uncertain reference-load profiles:
+to those same prices under uncertain reference-load profiles. The report's
+fixed-price diagnostic uses the nominal case and 100 draws with seed 2026:
 
 ```bash
 python main.py --model DP --day d1
-python main.py --q3-evaluate --day d1 --q3-scenario-count 1 --q3-seed 1 --q3-response-mode all
-python main.py --q3-evaluate --day d1 --q3-scenario-count 5 --q3-seed 1 --q3-response-mode all
-python main.py --q3-evaluate --day d1 --q3-scenario-count 100 --q3-seed 1 --q3-response-mode all
+python main.py --q3-evaluate --day d1 --q3-scenario-count 1 --q3-seed 2026 --q3-response-mode all
+python main.py --q3-evaluate --day d1 --q3-scenario-count 100 --q3-seed 2026 --q3-response-mode all
 ```
 
 The evaluation commands read saved DP prices; they do not solve DP again.
@@ -406,7 +406,7 @@ Evaluate saved deterministic and stochastic price vectors on the common
 100-scenario out-of-sample set without rerunning the pricing models:
 
 ```bash
-python main.py --q3-postprocess --day d1 --q3-response-mode all
+python main.py --q3-postprocess --day d1 --q3-response-mode both
 ```
 
 Postprocessing writes distinct method subdirectories under
@@ -417,16 +417,54 @@ The optimistic and independent evaluations share the same 100 unseen draws
 
 #### Financially matched Q3 study
 
-Fit the nominal benchmark and the stochastic alternatives with expected
-budget balance. Compare one change at a time:
+The report uses the fitted prices in the saved `Q3(2).zip` results
+archive. Its SHA-256 is
+`1e0f451bf9c722d20084e19b271f8c364b8e64916aa0685df689b54fc05bc9c6`.
+Run the following from the repository root to verify the archived results
+and reproduce the three matched-comparison figures from the saved replays.
 
 ```bash
-python main.py --day d1 --q3-optimize --q3-soft-ir expected --q3-scenario-count 1
-python main.py --day d1 --q3-optimize --q3-soft-ir expected --q3-scenario-count 5
-python main.py --day d1 --q3-optimize --q3-soft-ir expected --q3-scenario-count 5 --q3-risk-weight 0.5 --q3-cvar-alpha 0.7
-python main.py --day d1 --q3-optimize --q3-soft-ir scenario --q3-scenario-count 5
-python main.py --day d1 --q3-optimize --q3-soft-ir expected --q3-scenario-count 10
+archive='/path/to/Q3(2).zip'
+out='results/base/d1/Q3/report_audit'
+mkdir -p "$out"
+python reproduction/q3_financial_audit.py --repository . --results-zip "$archive" \
+  --output "$out/audit.json" --tables-directory "$out" --figure-directory "$out/figures"
+python reproduction/q3_training_replay.py --repository . --results-zip "$archive" \
+  --output "$out/training_replay.json"
+```
+
+| Output | Report use |
+| --- | --- |
+| `solver_priorities.csv` | Incumbents, bounds, gaps and logged warnings for both priorities |
+| `fitted_performance.csv` | Cost and congestion on the fitted schedules for each training sample |
+| `member_ir_frequencies.csv` | Per-member loss frequency against Model I on the 100 common test days |
+| `common_ceiling_saved_candidates.csv` | Three saved five-scenario incumbents evaluated under each CVaR weight at the same feasible participation ceiling |
+| `training_replay.json` | Fixed-price optimistic and independent replay on the five common training draws |
+| `figures/` | Cost and congestion comparison, manager surplus, and member losses |
+
+The audit compares each logged incumbent and bound to the fitted record. It
+also checks each saved solution hash and both replay modes against regenerated
+seed-999 reference profiles and Model I benchmarks. The common-ceiling output
+re-scores the saved incumbents. To reproduce the fixed-price diagnostic
+exactly, retain the original `results/base/d1/DP/cap_only.json` price export
+and the seed-2026 fixed-price replay alongside the matched-fit archive.
+
+To solve the fitted models again, use the commands below with an unrestricted
+Gurobi license. The archived time-limited incumbents can differ from a fresh
+solve. Use matched `.sol` or `.mst` checkpoints with `--q3-start` when available.
+
+```bash
+common=(--day d1 --q3-optimize --q3-seed 1 --q3-time-limit 300)
+for n in 1 3 5 10; do
+  python main.py "${common[@]}" --q3-soft-ir expected --q3-scenario-count "$n"
+done
+for weight in 0.5 1; do
+  python main.py "${common[@]}" --q3-soft-ir expected --q3-scenario-count 5 \
+    --q3-risk-weight "$weight" --q3-cvar-alpha 0.7
+done
+python main.py "${common[@]}" --q3-soft-ir scenario --q3-scenario-count 5
 python main.py --day d1 --q3-postprocess --q3-response-mode both
+python main.py --day d1 --q3-plots --q3-plot-scope report
 ```
 
 The two priorities are total shortfall and system cost. Expected IR uses one
